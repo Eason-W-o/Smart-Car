@@ -1,0 +1,13 @@
+# Keil-generated build output
+/demo/mdk/Objects/
+/demo/mdk/Listings/
+/demo/mdk/*.uvguix.*
+/demo/mdk/*.uvoptx.*
+/demo/mdk/*.log
+/demo/mdk/.vscode/*.log*
+# Local caches and editor history
+**/__pycache__/
+*.pyc
+
+# Experimental GCC objects and images
+/demo/gcc/build/

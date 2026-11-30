@@ -1,0 +1,51 @@
+﻿# ===== 构建产物 =====
+camera_car/demo/mdk/Objects/
+camera_car/demo/mdk/Listings/
+camera_car/demo/iar/program/
+**/*.o
+**/*.d
+**/*.axf
+**/*.map
+**/*.htm
+**/*.dep
+**/*.crf
+**/*.lnp
+**/*.iex
+**/*.sct
+**/*.uvguix.*
+**/*.bak
+**/*.log
+**/__pycache__/
+**/*.pyc
+
+# ===== 固件发布 hex（不入库，本地保留） =====
+camera_car/demo/mdk/*.hex
+**/*.hex
+
+# ===== 大体积资料/安装包 =====
+keil5.39.zip
+*.zip
+*.rar
+*.7z
+*.pptx
+*.pdf
+*.xlsx
+*.docx
+室内惯导组规则宣讲.pptx
+智能车培训（2025版）.pptx
+智能车摄像头组宣讲.pptx
+
+# ===== 跑车数据与临时分析 =====
+跑车记录/
+work/inspection/
+work/videos/
+work/papers/
+
+# ===== 工具环境与第三方仓库 =====
+tools/pyocd-env/
+tools/RT1064_GCC_迁移试验_20261117/
+无线串口项目/
+
+# ===== 系统/编辑器 =====
+.DS_Store
+Thumbs.db
