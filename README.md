@@ -32,3 +32,8 @@ UV4.exe -b camera_car\demo\mdk\rt1064.uvprojx -j0 -o build.log
 - 速度：`CAR_SPEED_DEFAULT`、`CAR_SPEED_TURN_FACTOR`、`CAR_SPEED_CROSS_FACTOR`
 - 转向：`CAR_STEER_KP/KD`、`CAR_STEER_SLEW_US`
 - 环岛：`CAR_RING_*`（当前 `CAR_RING_ENABLE=0`）
+
+## 文档
+- [跑车调试上下文（2026-11-30）](docs/跑车调试上下文_20261130.md)：当前固件逻辑、遥测/记录系统、已确认结论、待解决问题与优先级（接手调试先看这份）。
+- [队友使用说明](camera_car/队友使用说明.md)：VSCode + Keil 编译/烧录环境说明。
+- [166~169 次数据分析报告](work/data_analysis_166_169.md)：弯道/直道/十字/接收质量实测。
