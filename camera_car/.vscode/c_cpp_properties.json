@@ -52,7 +52,7 @@
                 "MCUXPRESSO_SDK",
                 "SD_ENABLED"
             ],
-            "compilerPath": "C:/Keil_v5/ARM/ARMCLANG/bin/armclang.exe",
+            "compilerPath": "C:/Users/33728/AppData/Local/Keil_v5/ARM/ARMCLANG/bin/armclang.exe",
             "compilerArgs": [
                 "--target=arm-arm-none-eabi",
                 "-mcpu=cortex-m7",

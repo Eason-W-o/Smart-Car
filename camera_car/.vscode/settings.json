@@ -23,8 +23,8 @@
     "editor.detectIndentation": false,
     "editor.formatOnSave": false,
     "terminal.integrated.defaultProfile.windows": "PowerShell",
-    "C_Cpp.default.compilerPath": "C:/Keil_v5/ARM/ARMCLANG/bin/armclang.exe",
+    "C_Cpp.default.compilerPath": "C:/Users/33728/AppData/Local/Keil_v5/ARM/ARMCLANG/bin/armclang.exe",
     "C_Cpp.intelliSenseCacheSize": 512,
     "C_Cpp.errorSquiggles": "enabled",
-    "KeilAssistant.MDK.Uv4Path": "C:\\Keil_v5\\UV4\\UV4.exe"
+    "KeilAssistant.MDK.Uv4Path": "C:\Users\33728\AppData\Local\Keil_v5\\UV4\\UV4.exe"
 }
