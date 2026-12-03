@@ -250,7 +250,7 @@ static void ring_update(const track_result_t *o,uint32_t now)
         if(ring.cross_until&&(int32_t)(now-ring.cross_until)<0){ring.votes_med=0;return;}
         /* ---- 环岛口计数：赛道上先经过的是出口，第二个口才是入口 ----
          * 每出现一次“单侧丢线”（或丢线侧换边）记一个口；只有到达第 CAR_RING_ENTRY_MOUTH_INDEX 个口才允许触发。 */
-        if(side&&have_island){   /* 只有“岛可见”时的单侧丢线才算环岛口，普通弯道/十字不计数 */
+        if(side){   /* 单侧丢线计数环岛口（入口口岛可能拍不到，不能强制黑岛） */
             uint8_t new_event=0;
             if(!ring.mouth_active)new_event=1;
             else if(ring.mouth_last_side!=(int8_t)side&&(uint32_t)(now-ring.mouth_last_ms)>200u)new_event=1;

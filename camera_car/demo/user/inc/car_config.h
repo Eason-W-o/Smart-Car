@@ -28,7 +28,7 @@
 #define CAR_SPEED_STEP              5.0f    /* 每次按 C13/C12 改变的目标速度，计数/10 ms */
 #define CAR_SPEED_RAMP              3.0f    /* 目标速度每 10ms 最大上升量；降目标时限幅是它的2倍=600计数/s，减速指令更早到位 */
 #define CAR_SPEED_TURN_FACTOR       0.70f   /* 弯道最低速度比例：140×0.68≈95，S 弯少丢线 */
-#define CAR_SPEED_SPECIAL_FACTOR    0.62f   /* 环岛/其它元素速度比例（暂不用环岛） */
+#define CAR_SPEED_SPECIAL_FACTOR    0.55f   /* 环岛/其它元素速度比例（暂不用环岛） */
 #define CAR_SPEED_TURN_RANGE_PX     75.0f   /* 误差到 70px 就降到最低比例；比 110 更早开始减速（识别晚 + 惯性大的补偿） */
 #define CAR_SPEED_FACTOR_FILTER     0.40f   /* 速度比例低通（0..1）：避免误差抖动导致油门目标忽高忽低（顿挫感） */
 #define CAR_SPEED_CROSS_FACTOR      0.82f   /* 十字直行段速度比例：140×0.86≈120 */
@@ -146,11 +146,11 @@
 #define CAR_RING_OPEN_ABOVE_ROWS    6       /* 缺口上方开口行数下限 */
 #define CAR_RING_OPEN_BELOW_ROWS    4       /* 缺口下方开口行数下限 */
 #define CAR_RING_ENTER_MS           700u    /* 进环开环兜底打角时长（补线失败时用），毫秒 */
-#define CAR_RING_ENTER_MIN_MS       300u    /* ENTER 阶段最少满舵时间：先保证车头真的拐进去，再谈补线 */
+#define CAR_RING_ENTER_MIN_MS       450u    /* ENTER 阶段最少满舵时间：先保证车头真的拐进去，再谈补线 */
 #define CAR_RING_ENTER_MAX_MS       900u    /* ENTER 阶段最长等待时间（等岛边线出现），超时强制进 INSIDE */
 #define CAR_RING_ENTER_READY_FRAMES  2      /* ENTER 阶段连续看到岛边线这么多帧 → 进 INSIDE 开始按岛边线拐进环 */
 #define CAR_RING_PEAK_FALL_PX       3.0f    /* 信边线从峰值回落超过该值 → 认为已过环岛口，开始补线走中线（3px 更容易满足） */
-#define CAR_RING_ENTER_BIAS_PX      38.0f   /* ENTER 阶段朝环岛的固定打角（等效误差 px，方向=ring.side）；45×2.95≈133us。环岛口靠补线算方向会反/直行，必须靠它主动拐进去 */
+#define CAR_RING_ENTER_BIAS_PX      45.0f   /* ENTER 阶段朝环岛的固定打角（等效误差 px，方向=ring.side）；45×2.95≈133us。环岛口靠补线算方向会反/直行，必须靠它主动拐进去 */
 #define CAR_RING_MIN_SPEED_SUM      40      /* 触发环岛要求左右轮速度之和下限（计数/10ms）；静止摆放时画面同样满足判据，必须用运动门控 */
 #define CAR_RING_INSIDE_COUNTS      26000u  /* 触发→出环口的编码器计数：v3 实测整段环岛 24000~30000 计数，取 24000 进 EXIT */
 #define CAR_RING_INSIDE_MAX_MS      4000u   /* INSIDE 安全超时（计数走满前防卡死） */
@@ -167,10 +167,10 @@
 #define CAR_RING_CROSS_BLOCK_MS     600u
 #define CAR_RING_ENTRY_MOUTH_INDEX  2       /* 从第几个环岛口入环：赛道先经过出口，第 2 个口才是入口 */
 #define CAR_RING_MOUTH_MIN_COUNTS   300u   /* 第 1 个口到入口之间至少走过的编码器计数（防止同一口重复计数） */
-#define CAR_RING_MOUTH_RESET_COUNTS 25000u  /* 距离太远就清零口计数（下一圈重新数） */
+#define CAR_RING_MOUTH_RESET_COUNTS 150000u  /* 距离太远就清零口计数（下一圈重新数） */
     /* 十字通过期间及结束后这段时间禁止环岛触发，防止十字被环岛抢走 */
 #define CAR_RING_INSIDE_BIAS_MS     800u    /* 进环后继续向环内维持打角的时间，毫秒；防止打角时间一到就回正 */
-#define CAR_RING_INSIDE_BIAS_PX     24.0f   /* 环内继续向环侧的附加偏差，像素 */
+#define CAR_RING_INSIDE_BIAS_PX     42.0f   /* 环内继续向环侧的附加偏差，像素 */
 #define CAR_RING_GUIDE_MIN_WEIGHT   8       /* （旧）环内重建中线权重下限 */
 #define CAR_OBSTACLE_ENABLE         0       /* 障碍/断路分支识别：1=启用，0=关闭（本阶段关闭） */
 #define CAR_OBSTACLE_SIDE           0       /* 绕行方向：0=自动选较宽白色分支；-1=左；+1=右 */
