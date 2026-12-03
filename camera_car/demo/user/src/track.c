@@ -263,36 +263,85 @@ static void ring_update(const track_result_t *o,uint32_t now)
  * 返回 0 表示本帧没有足够有效行。 */
 static int ring_band_follow(const track_result_t *o,float *err,float *curv)
 {
-    int y,rows=0,wsum=0,far_n=0,near_n=0;
-    float sum=0.0f,far_c=0.0f,near_c=0.0f,prev_c=-1.0f;
+    int y,rows=0,wsum=0,far_n=0,near_n=0,mn=0;
+    float sum=0.0f,far_c=0.0f,near_c=0.0f,prev_c=-1.0f,med_w=0.0f;
+    float tmp[CAR_IMAGE_H];
+    /* 先算本帧已学习的白带宽度中位数：边界不可用行用它兜底 */
     for(y=CAR_LOOKAHEAD_ROW-CAR_LOOKAHEAD_HALF_WINDOW;
-        y<=CAR_LOOKAHEAD_ROW+CAR_LOOKAHEAD_HALF_WINDOW;y++){
+        y<=CAR_LOOKAHEAD_ROW+CAR_LOOKAHEAD_HALF_WINDOW;y++)
+        if(band_w[y]>1.0f)tmp[mn++]=band_w[y];
+    if(mn)med_w=tmp[mn/2];
+    for(y=CAR_LOOKAHEAD_ROW-CAR_RING_BAND_WIDE;
+        y<=CAR_LOOKAHEAD_ROW+CAR_RING_BAND_WIDE;y++){
         int l,r,w,wt;
         float c,limit;
+        if(y<0||y>=CAR_IMAGE_H)continue;
         if(!row_seen[y])continue;
         l=o->left[y];r=o->right[y];
         if(l>1&&r<CAR_IMAGE_W-2){
             w=r-l+1;
             band_w[y]=band_w[y]>0.0f?(1.0f-CAR_RING_BAND_FILTER)*band_w[y]+CAR_RING_BAND_FILTER*(float)w:(float)w;
+            c=((float)l+(float)r)*0.5f;
+            limit=(float)w*0.45f;
         }else if(band_w[y]>1.0f){
             w=(int)band_w[y];
             if(l<=1&&r<CAR_IMAGE_W-2){l=r-w;if(l<0)l=0;}
             else if(r>=CAR_IMAGE_W-2&&l>1){r=l+w;if(r>CAR_IMAGE_W-1)r=CAR_IMAGE_W-1;}
             else continue;
-        }else continue;
-        c=((float)l+(float)r)*0.5f;
-        limit=(float)w*0.45f;              /* 相邻行中心跳变限幅，防止跳白带 */
+            c=((float)l+(float)r)*0.5f;
+            limit=(float)w*0.45f;
+        }else{
+            /* 两侧边界都不可用（环内白带占满画面）：用跟踪器给出的中线 */
+            if(o->mid[y]<=0||o->mid[y]>=CAR_IMAGE_W-1)continue;
+            if(med_w<=1.0f)continue;
+            w=(int)med_w;c=(float)o->mid[y];limit=(float)w*0.6f;
+        }
         if(prev_c>0.0f&&fabsf(c-prev_c)>limit)continue;
         prev_c=c;
-        wt=CAR_LOOKAHEAD_HALF_WINDOW+1-abs(y-CAR_LOOKAHEAD_ROW);
+        wt=CAR_LOOKAHEAD_ROW+CAR_RING_BAND_WIDE-y+1;
         if(wt<=0)continue;
         sum+=c*(float)wt;wsum+=wt;rows++;
         if(y<=CAR_LOOKAHEAD_ROW-4){far_c+=c;far_n++;}
         else if(y>=CAR_LOOKAHEAD_ROW+4){near_c+=c;near_n++;}
     }
-    if(wsum<8||rows<3)return 0;
+    if(wsum<6||rows<2)return 0;
     *err=sum/(float)wsum-CAR_IMAGE_W*0.5f;
     *curv=(far_n&&near_n)?(far_c/(float)far_n-near_c/(float)near_n):0.0f;
+    return 1;
+}
+
+/* 环内兜底：用“岛边线 + 本帧学习到的白带宽度一半”算白带中心。
+ * 环内图像里岛边缘通常一直可见，比固定偏置可靠。 */
+static int ring_island_center(const track_result_t *o,float *err)
+{
+    int y,rows=0,mn=0;
+    float sum=0.0f,med_w=0.0f,tmp[CAR_IMAGE_H];
+    for(y=CAR_LOOKAHEAD_ROW-CAR_RING_BAND_WIDE;
+        y<=CAR_LOOKAHEAD_ROW+CAR_RING_BAND_WIDE;y++){
+        if(y<0||y>=CAR_IMAGE_H)continue;
+        if(band_w[y]>1.0f)tmp[mn++]=band_w[y];
+    }
+    if(mn)med_w=tmp[mn/2];
+    if(med_w<=1.0f)return 0;
+    for(y=CAR_LOOKAHEAD_ROW-CAR_RING_BAND_WIDE;
+        y<=CAR_LOOKAHEAD_ROW+CAR_RING_BAND_WIDE;y++){
+        int wt;
+        float c;
+        if(y<0||y>=CAR_IMAGE_H)continue;
+        if(!row_seen[y])continue;
+        if(ring.side<0){
+            if(o->left[y]<=1)continue;
+            c=(float)o->left[y]+med_w*0.5f;
+        }else{
+            if(o->right[y]>=CAR_IMAGE_W-2)continue;
+            c=(float)o->right[y]-med_w*0.5f;
+        }
+        wt=CAR_RING_BAND_WIDE+1-abs(y-CAR_LOOKAHEAD_ROW);
+        if(wt<=0)continue;
+        sum+=c*(float)wt;rows++;
+    }
+    if(rows<3)return 0;
+    *err=clampf(sum/(float)rows-CAR_IMAGE_W*0.5f,-CAR_STEER_ERR_LIMIT_PX,CAR_STEER_ERR_LIMIT_PX);
     return 1;
 }
 
@@ -613,7 +662,12 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
                                       -CAR_STEER_ERR_LIMIT_PX,CAR_STEER_ERR_LIMIT_PX);
                 lost_frames=0;o->valid=1;
             }else{
-                previous_error=ring.side*CAR_RING_INSIDE_BIAS_PX;   /* 白带不可用：持续朝环侧 */
+                float ierr;
+                if(ring_island_center(o,&ierr))
+                    previous_error=clampf(ierr+CAR_RING_CURV_FF*0.0f,
+                                          -CAR_STEER_ERR_LIMIT_PX,CAR_STEER_ERR_LIMIT_PX);
+                else
+                    previous_error=ring.side*CAR_RING_INSIDE_BIAS_PX;   /* 都不可用才用固定偏置 */
                 lost_frames=0;o->valid=1;
             }
             ring.carry=previous_error;
