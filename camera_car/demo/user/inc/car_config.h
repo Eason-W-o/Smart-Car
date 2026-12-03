@@ -154,9 +154,9 @@
 #define CAR_RING_MIN_SPEED_SUM      40      /* 触发环岛要求左右轮速度之和下限（计数/10ms）；静止摆放时画面同样满足判据，必须用运动门控 */
 #define CAR_RING_INSIDE_COUNTS      24000u  /* 触发→出环口的编码器计数：v3 实测整段环岛 24000~30000 计数，取 24000 进 EXIT */
 #define CAR_RING_INSIDE_MAX_MS      4000u   /* INSIDE 安全超时（计数走满前防卡死） */
-#define CAR_RING_EXIT_COUNTS        6000u   /* EXIT 阶段继续走这么多计数把出环弧线走完 */
+#define CAR_RING_EXIT_COUNTS        21000u  /* EXIT 里程：环内速度约 100 计数/10ms → 21000≈2100ms（和 EXIT_MS 对齐） */   /* EXIT 阶段继续走这么多计数把出环弧线走完 */
 #define CAR_RING_EXIT_BIAS_PX       20.0f   /* EXIT 阶段朝环侧的偏置（等效误差 px） */
-#define CAR_RING_EXIT_MS            1500u   /* EXIT 安全超时 */
+#define CAR_RING_EXIT_MS            2100u   /* 出环阶段时长，按时间算约 2100ms */   /* EXIT 安全超时 */
 #define CAR_RING_INSIDE_BIAS_MS     800u    /* 进环后继续向环内维持打角的时间，毫秒；防止打角时间一到就回正 */
 #define CAR_RING_INSIDE_BIAS_PX     24.0f   /* 环内继续向环侧的附加偏差，像素 */
 #define CAR_RING_GUIDE_MIN_WEIGHT   8       /* （旧）环内重建中线权重下限 */
@@ -216,3 +216,10 @@
 #error "Differential steering needs two independent motors"
 #endif
 #endif
+
+/* ---- 蜂鸣器（RT1064 主板板载，BEEP 经三极管，控制脚 B11） ---- */
+#define CAR_BUZZER_ENABLE           1
+#define CAR_BUZZER_PIN              B11
+#define CAR_BUZZER_ACTIVE_HIGH      1       /* 1=高电平响；反了改 0 */
+#define CAR_BUZZER_ON_MS            80
+#define CAR_BUZZER_OFF_MS           80
