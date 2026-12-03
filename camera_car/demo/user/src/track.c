@@ -264,8 +264,8 @@ static void ring_update(const track_result_t *o,uint32_t now)
         if(!ring.lap_valid)return;
         {
             uint32_t ds=(uint32_t)(car_distance-ring.lap_start_dist);
-            uint32_t lo=ring.lap_len*82u/100u;
-            uint32_t hi=ring.lap_len+(ring.lap_len/8u);
+            uint32_t lo=ring.lap_len*(uint32_t)CAR_RING_LAP_LO_PCT/100u;
+            uint32_t hi=ring.lap_len*(uint32_t)CAR_RING_LAP_HI_PCT/100u;
             if(ds<lo||ds>hi)return;
         }
         if(!have_island&&!have_side){ring.votes_med=0;return;}

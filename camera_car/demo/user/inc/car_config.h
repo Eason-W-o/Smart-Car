@@ -235,3 +235,6 @@
 #error "Differential steering needs two independent motors"
 #endif
 #endif
+
+#define CAR_RING_LAP_LO_PCT        82      /* 环岛入口窗口：本圈已走距离 ≥ 圈长×82% 才允许触发 */
+#define CAR_RING_LAP_HI_PCT        112     /* 允许到圈长×112%（入口实测约 87%） */
