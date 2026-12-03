@@ -47,7 +47,11 @@ static struct {
     float peak;                       /* ENTER 阶段信边线（左环=左线）弧度的峰值 */
     uint8_t ref_left[CAR_IMAGE_H], ref_right[CAR_IMAGE_H]; /* 0=该行无基准 */
     uint32_t stage_ms, ref_ms, cooldown_until;
-    uint32_t island_ms, side_ms, exit_end_ms, cross_until;   /* 黑岛/单侧丢线“最近看到”时间、出环结束时间 */
+    uint32_t island_ms, side_ms, exit_end_ms, cross_until;
+    uint8_t  mouth_events;              /* 已经过几个环岛口（先经过出口，第 2 个才是入口） */
+    uint8_t  mouth_active;
+    int8_t   mouth_last_side;
+    uint32_t mouth_first_dist, mouth_last_ms;   /* 黑岛/单侧丢线“最近看到”时间、出环结束时间 */
     int8_t   last_side;                          /* 最近一次判出的环岛侧 */
     float    exit_carry;                         /* 出环结束时的打角，用于平滑过渡 */
 } ring;
@@ -244,14 +248,36 @@ static void ring_update(const track_result_t *o,uint32_t now)
         /* 十字正在通过 / 刚通过：禁止触发环岛（十字出口的单侧丢线+黑岛误亮会假触发） */
         if(active==TRACK_CROSS){ring.cross_until=now+CAR_RING_CROSS_BLOCK_MS;ring.votes_med=0;return;}
         if(ring.cross_until&&(int32_t)(now-ring.cross_until)<0){ring.votes_med=0;return;}
+        /* ---- 环岛口计数：赛道上先经过的是出口，第二个口才是入口 ----
+         * 每出现一次“单侧丢线”（或丢线侧换边）记一个口；只有到达第 CAR_RING_ENTRY_MOUTH_INDEX 个口才允许触发。 */
+        if(side){
+            uint8_t new_event=0;
+            if(!ring.mouth_active)new_event=1;
+            else if(ring.mouth_last_side!=(int8_t)side&&(uint32_t)(now-ring.mouth_last_ms)>200u)new_event=1;
+            if(new_event){
+                ring.mouth_active=1;
+                if(ring.mouth_events<255)ring.mouth_events++;
+                if(ring.mouth_events==1)ring.mouth_first_dist=car_distance;
+            }
+            ring.mouth_last_side=(int8_t)side;ring.mouth_last_ms=now;
+        }else if(ring.mouth_active&&(uint32_t)(now-ring.side_ms)>CAR_RING_SIDE_MEMORY_MS){
+            ring.mouth_active=0;
+        }
+        if(ring.mouth_events){
+            uint32_t d=(uint32_t)(car_distance-ring.mouth_first_dist);
+            if(d>CAR_RING_MOUTH_RESET_COUNTS){ring.mouth_events=0;ring.mouth_active=0;}
+        }
         if(!have_island&&!have_side){ring.votes_med=0;return;}
         if(!have_island||!have_side)return;   /* 只有一半证据：保留记忆，不计数也不清零 */
+        if(ring.mouth_events<CAR_RING_ENTRY_MOUTH_INDEX)return;   /* 出口/更早的口：只计数不触发 */
+        if((uint32_t)(car_distance-ring.mouth_first_dist)<CAR_RING_MOUTH_MIN_COUNTS)return;
         if(ring.votes_med<255)ring.votes_med++;
         if(ring.votes_med>=CAR_RING_MEDIUM_CONFIRM_FRAMES){
             ring.side=ring.last_side?ring.last_side:(int8_t)side;
             ring.stage=RING_STAGE_ENTER;ring.stage_ms=now;
             ring.dist0=car_distance;ring.exit_dist0=car_distance;
             ring.votes_med=0;ring.peak_valid=0;ring.peak=0;ring.enter_ready=0;ring.trust_side=ring.side;
+            ring.mouth_events=0;ring.mouth_active=0;
         }
     }
 }
@@ -592,7 +618,7 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
                      (uint8_t)clampi(edge_rows_l,0,255),(uint8_t)clampi(edge_rows_r,0,255),
                      (uint8_t)(ring.side<0?1u:(ring.side>0?2u:0u)),
                      (uint8_t)(o->ring_cand?1u:0u),
-                     (uint8_t)clampi((int)((car_distance-ring.dist0)/100),0,255));
+                     (uint8_t)clampi((int)ring.mouth_events,0,255));
     }
 #endif
     o->valid=(uint8_t)(contrast>=CAR_MIN_CONTRAST && valid>=CAR_MIN_VALID_ROWS && weight_sum>0);
