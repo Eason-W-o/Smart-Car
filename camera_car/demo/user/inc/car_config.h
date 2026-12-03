@@ -160,6 +160,10 @@
 #define CAR_RING_ISLAND_MEMORY_MS   400u    /* 黑岛“最近看到”记忆时间：岛和单侧丢线不必同一帧出现 */
 #define CAR_RING_SIDE_MEMORY_MS     350u    /* 单侧丢线记忆时间 */
 #define CAR_RING_EXIT_BLEND_MS      300u    /* 出环结束后把环内打角平滑过渡到正常巡线的时间 */
+#define CAR_RING_CURV_FF            0.6f    /* 白带跟踪的曲率前馈增益：用远/近行中心差提前打角，环内不靠 P 硬追 */
+#define CAR_RING_ENTER_EXTRA_PX     6.0f    /* ENTER 阶段在白带中心之外额外朝环侧的偏置（px） */
+#define CAR_RING_BAND_FILTER        0.3f    /* 逐行白带宽度学习低通（0..1） */
+#define CAR_RING_CROSS_BLOCK_MS     600u    /* 十字通过期间及结束后这段时间禁止环岛触发，防止十字被环岛抢走 */
 #define CAR_RING_INSIDE_BIAS_MS     800u    /* 进环后继续向环内维持打角的时间，毫秒；防止打角时间一到就回正 */
 #define CAR_RING_INSIDE_BIAS_PX     24.0f   /* 环内继续向环侧的附加偏差，像素 */
 #define CAR_RING_GUIDE_MIN_WEIGHT   8       /* （旧）环内重建中线权重下限 */
