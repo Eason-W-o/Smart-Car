@@ -3,6 +3,7 @@
     "tasks": [
         {
             "label": "Keil: 编译 RT1064",
+            "detail": "Keil UV4 -b 增量编译 demo/mdk/rt1064.uvprojx（Ctrl+Shift+B）",
             "type": "process",
             "command": "powershell.exe",
             "args": [
@@ -10,7 +11,9 @@
                 "-ExecutionPolicy",
                 "Bypass",
                 "-File",
-                "${workspaceFolder}/.vscode/build-keil.ps1"
+                "${workspaceFolder}/.vscode/build-keil.ps1",
+                "-Action",
+                "build"
             ],
             "options": {
                 "cwd": "${workspaceFolder}"
@@ -19,11 +22,205 @@
                 "kind": "build",
                 "isDefault": true
             },
+            "problemMatcher": {
+                "owner": "keil",
+                "source": "Keil",
+                "fileLocation": "absolute",
+                "pattern": [
+                    {
+                        "regexp": "^(.+?)\\((\\d+)\\):\\s*(error|warning):?\\s*(.*)$",
+                        "file": 1,
+                        "line": 2,
+                        "severity": 3,
+                        "message": 4
+                    }
+                ]
+            },
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated",
+                "clear": true,
+                "focus": false
+            }
+        },
+        {
+            "label": "RT1064: 重新编译",
+            "detail": "Keil UV4 -r 全量重新编译",
+            "type": "process",
+            "command": "powershell.exe",
+            "args": [
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "${workspaceFolder}/.vscode/build-keil.ps1",
+                "-Action",
+                "rebuild"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "group": "build",
+            "problemMatcher": {
+                "owner": "keil",
+                "source": "Keil",
+                "fileLocation": "absolute",
+                "pattern": [
+                    {
+                        "regexp": "^(.+?)\\((\\d+)\\):\\s*(error|warning):?\\s*(.*)$",
+                        "file": 1,
+                        "line": 2,
+                        "severity": 3,
+                        "message": 4
+                    }
+                ]
+            },
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated",
+                "clear": true,
+                "focus": false
+            }
+        },
+        {
+            "label": "RT1064: 烧录",
+            "detail": "Keil UV4 -f 把当前固件烧录到小车（使用工程里配置的 CMSIS-DAP）",
+            "type": "process",
+            "command": "powershell.exe",
+            "args": [
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "${workspaceFolder}/.vscode/build-keil.ps1",
+                "-Action",
+                "flash"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "group": "test",
+            "problemMatcher": [],
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated",
+                "clear": true,
+                "focus": false
+            }
+        },
+        {
+            "label": "RT1064: 编译并烧录",
+            "detail": "先全量重新编译，再烧录",
+            "dependsOrder": "sequence",
+            "dependsOn": [
+                "RT1064: 重新编译",
+                "RT1064: 烧录"
+            ],
             "problemMatcher": [],
             "presentation": {
                 "reveal": "always",
                 "panel": "dedicated",
                 "clear": true
+            }
+        },
+        {
+            "label": "RT1064: 清理",
+            "detail": "Keil UV4 -c 清理中间文件",
+            "type": "process",
+            "command": "powershell.exe",
+            "args": [
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "${workspaceFolder}/.vscode/build-keil.ps1",
+                "-Action",
+                "clean"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [],
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated",
+                "clear": true,
+                "focus": false
+            }
+        },
+        {
+            "label": "RT1064: 归档当前 HEX",
+            "detail": "把 Objects/rt1064.hex 另存为 demo/mdk/rt1064_日期时间.hex",
+            "type": "process",
+            "command": "powershell.exe",
+            "args": [
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "${workspaceFolder}/.vscode/build-keil.ps1",
+                "-Action",
+                "archive"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [],
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated",
+                "clear": true,
+                "focus": false
+            }
+        },
+        {
+            "label": "RT1064: 环境自检",
+            "detail": "检查 Keil 路径、Arm Compiler 版本、MIMXRT1064_DFP 器件包、Arm 许可证状态",
+            "type": "process",
+            "command": "powershell.exe",
+            "args": [
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "${workspaceFolder}/.vscode/build-keil.ps1",
+                "-Action",
+                "doctor"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [],
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated",
+                "clear": true,
+                "focus": false
+            }
+        },
+        {
+            "label": "RT1064: 打开 Keil 工程",
+            "detail": "用 Keil uVision 打开 rt1064.uvprojx（改器件/编译器/调试器选项时用）",
+            "type": "process",
+            "command": "powershell.exe",
+            "args": [
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "${workspaceFolder}/.vscode/build-keil.ps1",
+                "-Action",
+                "gui"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [],
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated",
+                "clear": true,
+                "focus": false
             }
         }
     ]

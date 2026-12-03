@@ -1,1 +1,30 @@
-{}
+{
+    "files.encoding": "utf8",
+    "files.autoGuessEncoding": false,
+    "files.associations": {
+        "*.uvprojx": "xml",
+        "*.uvproj": "xml",
+        "*.uvoptx": "xml",
+        "*.uvguix.*": "json"
+    },
+    "files.exclude": {
+        "**/demo/mdk/Listings": true,
+        "**/__pycache__": true
+    },
+    "search.exclude": {
+        "**/demo/mdk/Listings": true,
+        "**/demo/mdk/Objects": true,
+        "**/libraries/sdk": true,
+        "**/libraries/components": true,
+        "**/.vscode/logs": true
+    },
+    "editor.tabSize": 4,
+    "editor.insertSpaces": true,
+    "editor.detectIndentation": false,
+    "editor.formatOnSave": false,
+    "terminal.integrated.defaultProfile.windows": "PowerShell",
+    "C_Cpp.default.compilerPath": "C:/Keil_v5/ARM/ARMCLANG/bin/armclang.exe",
+    "C_Cpp.intelliSenseCacheSize": 512,
+    "C_Cpp.errorSquiggles": "enabled",
+    "KeilAssistant.MDK.Uv4Path": "C:\\Keil_v5\\UV4\\UV4.exe"
+}

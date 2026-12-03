@@ -1,7 +1,8 @@
 {
+    "version": 4,
     "configurations": [
         {
-            "name": "RT1064 Keil ARM Compiler 6",
+            "name": "RT1064 / Keil ARM Compiler 6",
             "includePath": [
                 "${workspaceFolder}/demo/user/inc",
                 "${workspaceFolder}/demo/code",
@@ -51,7 +52,7 @@
                 "MCUXPRESSO_SDK",
                 "SD_ENABLED"
             ],
-            "compilerPath": "${env:LOCALAPPDATA}/Keil_v5/ARM/ARMCLANG/bin/armclang.exe",
+            "compilerPath": "C:/Keil_v5/ARM/ARMCLANG/bin/armclang.exe",
             "compilerArgs": [
                 "--target=arm-arm-none-eabi",
                 "-mcpu=cortex-m7",
@@ -59,8 +60,16 @@
             ],
             "cStandard": "c11",
             "cppStandard": "c++17",
-            "intelliSenseMode": "windows-clang-arm"
+            "intelliSenseMode": "windows-clang-arm",
+            "browse": {
+                "path": [
+                    "${workspaceFolder}/demo/user/inc",
+                    "${workspaceFolder}/libraries/zf_common",
+                    "${workspaceFolder}/libraries/zf_driver",
+                    "${workspaceFolder}/libraries/zf_device"
+                ],
+                "limitSymbolsToIncludedHeaders": true
+            }
         }
-    ],
-    "version": 4
+    ]
 }

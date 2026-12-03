@@ -100,9 +100,9 @@
 #define CAR_CROSS_MIN_ROWS          6       /* 十字退出阈值：横贯行数低于此值且能正常巡线就退出 */
 #define CAR_CROSS_ENABLE            1       /* 十字识别：1=启用（用户反馈十字已能正常通过） */
 #define CAR_CROSS_MAX_MS            550     /* 十字状态最长保持时间，毫秒；太长会卡直、错过十字后的弯 */
-#define CAR_RING_ENABLE             0       /* 环岛识别：0=关闭（当前先排除环岛影响，看其它地方）；调环岛时改回 1 */
+#define CAR_RING_ENABLE             1       /* 环岛识别：1=启用（黑岛+单侧丢线组合触发，见 track.c ring_update）；0=只显示/记录不控制 */
 #define CAR_RING_CONFIRM_FRAMES     3       /* 强判据（开口≥STRONG_OPEN 且 对侧贴合≥STRONG_MATCH）连续帧数 */
-#define CAR_RING_MEDIUM_CONFIRM_FRAMES 4    /* 中等判据需要连续保持的帧数（约 160ms）；间隔一帧即清零 */
+#define CAR_RING_MEDIUM_CONFIRM_FRAMES 2    /* 触发确认帧数：黑岛+单侧丢线同时成立连续 2 帧即触发（约 40ms）；误触发就改回 4 */
 #define CAR_RING_STRONG_OPEN        45      /* 强判据：开口行数（实测真环岛口 47~61 行） */
 #define CAR_RING_STRONG_MATCH       55      /* 强判据：对侧贴合直道基准行数（实测真口 66~79 行） */
 #define CAR_RING_COOLDOWN_MS        3000u   /* 一次环岛状态结束后冷却，防止原地重复触发 */
@@ -135,8 +135,8 @@
  * 十字：两侧都丢线 + 前方有直行路段。 */
 #define CAR_RING_LOST_TOP           45      /* 统计“一侧丢线”的图像行范围上界 */
 #define CAR_RING_LOST_BOTTOM        95      /* 下界 */
-#define CAR_RING_LOST_MIN_ROWS      10      /* 一侧丢线至少这么多行才考虑环岛 */
-#define CAR_RING_OTHER_LOST_MAX_ROWS 10     /* 另一侧丢线行数上限（超过就不算单侧口） */
+#define CAR_RING_LOST_MIN_ROWS      10      /* 一侧丢线至少这么多行 → 判“到环岛口/哪一侧是环”（组合触发与十字仲裁都用它） */
+#define CAR_RING_OTHER_LOST_MAX_ROWS 10     /* 另一侧丢线行数上限（超过就不算单侧口，即不是环岛口） */
 #define CAR_RING_AHEAD_TOP          42      /* “前方直行路段”检测带的上界（远） */
 #define CAR_RING_AHEAD_BOTTOM       72      /* 下界 */
 #define CAR_RING_AHEAD_MIN_ROWS     8       /* 检测带内“白路有界且宽度合理”的行数下限 */
@@ -147,10 +147,16 @@
 #define CAR_RING_OPEN_BELOW_ROWS    4       /* 缺口下方开口行数下限 */
 #define CAR_RING_ENTER_MS           700u    /* 进环开环兜底打角时长（补线失败时用），毫秒 */
 #define CAR_RING_ENTER_MIN_MS       300u    /* ENTER 阶段最少满舵时间：先保证车头真的拐进去，再谈补线 */
-#define CAR_RING_ENTER_MAX_MS       1500u   /* ENTER 阶段最长等待时间（等信边线弧度峰值），超时强制进 INSIDE */
+#define CAR_RING_ENTER_MAX_MS       900u    /* ENTER 阶段最长等待时间（等岛边线出现），超时强制进 INSIDE */
+#define CAR_RING_ENTER_READY_FRAMES  2      /* ENTER 阶段连续看到岛边线这么多帧 → 进 INSIDE 开始按岛边线拐进环 */
 #define CAR_RING_PEAK_FALL_PX       3.0f    /* 信边线从峰值回落超过该值 → 认为已过环岛口，开始补线走中线（3px 更容易满足） */
-#define CAR_RING_ENTER_BIAS_PX      55.0f   /* 进环开环打角对应的等效误差，像素；55×3.7≈204us，打满舵机行程 */
-#define CAR_RING_INSIDE_MAX_MS      2500u   /* 进环状态最长保持时间 */
+#define CAR_RING_ENTER_BIAS_PX      45.0f   /* ENTER 阶段朝环岛的固定打角（等效误差 px，方向=ring.side）；45×2.95≈133us。环岛口靠补线算方向会反/直行，必须靠它主动拐进去 */
+#define CAR_RING_MIN_SPEED_SUM      40      /* 触发环岛要求左右轮速度之和下限（计数/10ms）；静止摆放时画面同样满足判据，必须用运动门控 */
+#define CAR_RING_INSIDE_COUNTS      24000u  /* 触发→出环口的编码器计数：v3 实测整段环岛 24000~30000 计数，取 24000 进 EXIT */
+#define CAR_RING_INSIDE_MAX_MS      4000u   /* INSIDE 安全超时（计数走满前防卡死） */
+#define CAR_RING_EXIT_COUNTS        6000u   /* EXIT 阶段继续走这么多计数把出环弧线走完 */
+#define CAR_RING_EXIT_BIAS_PX       20.0f   /* EXIT 阶段朝环侧的偏置（等效误差 px） */
+#define CAR_RING_EXIT_MS            1500u   /* EXIT 安全超时 */
 #define CAR_RING_INSIDE_BIAS_MS     800u    /* 进环后继续向环内维持打角的时间，毫秒；防止打角时间一到就回正 */
 #define CAR_RING_INSIDE_BIAS_PX     24.0f   /* 环内继续向环侧的附加偏差，像素 */
 #define CAR_RING_GUIDE_MIN_WEIGHT   8       /* （旧）环内重建中线权重下限 */

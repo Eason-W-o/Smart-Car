@@ -8,6 +8,7 @@
 # Local caches and editor history
 **/__pycache__/
 *.pyc
+/.vscode/logs/
 
 # Experimental GCC objects and images
 /demo/gcc/build/

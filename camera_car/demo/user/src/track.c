@@ -2,6 +2,7 @@
  * Image-only element heuristics; validate against real camera frames on the course.
  */
 #include "track.h"
+#include "car_control.h"
 #include "run_log.h"
 #include <string.h>
 #include <math.h>
@@ -30,12 +31,17 @@ static uint8_t edge_hist_i,edge_hist_n;             /* 环形历史，用于判�
 #define RING_STAGE_IDLE     0
 #define RING_STAGE_ENTER    1
 #define RING_STAGE_INSIDE   2
+#define RING_STAGE_EXIT     3
 static struct {
     int8_t  side;                       /* 0=无, -1=左环, +1=右环 */
     int8_t  stage;                      /* RING_STAGE_* */
     uint8_t votes, votes_strong, votes_med;
     uint8_t have_ref;
     uint8_t peak_valid;
+    uint8_t enter_ready;              /* ENTER 阶段连续看到“岛边线”的帧数 */
+    uint8_t inside_lost, exit_ready;  /* INSIDE 里岛边线消失计数 / EXIT 里两侧恢复计数 */
+    float carry;                      /* 出环时锁存的环内打角（环曲率），补线失败时用 */
+    uint32_t dist0, exit_dist0;       /* 触发时的 car_distance / 进 EXIT 时的 car_distance（按距离分阶段） */
     int8_t trust_side;                /* 补线时信哪条边：-1=信左线补右线，+1=信右线补左线 */
     float peak;                       /* ENTER 阶段信边线（左环=左线）弧度的峰值 */
     uint8_t ref_left[CAR_IMAGE_H], ref_right[CAR_IMAGE_H]; /* 0=该行无基准 */
@@ -179,24 +185,58 @@ static void ring_edge_push(void)
     if(edge_hist_n<CAR_RING_EDGE_HIST)edge_hist_n++;
 }
 
+/* 由“单侧丢线”判环岛侧：左丢/右在 = 左环(-1)，右丢/左在 = 右环(+1)。
+ * 这是“到没到环岛口”的判据；是不是环岛由 ring_island_scan 的黑岛证据保证。 */
+static int ring_open_side(void)
+{
+    int l=ring_left_lost>=CAR_RING_LOST_MIN_ROWS&&ring_right_lost<CAR_RING_OTHER_LOST_MAX_ROWS;
+    int r=ring_right_lost>=CAR_RING_LOST_MIN_ROWS&&ring_left_lost<CAR_RING_OTHER_LOST_MAX_ROWS;
+    if(l&&!r)return -1;
+    if(r&&!l)return 1;
+    return 0;
+}
+
 static void ring_update(const track_result_t *o,uint32_t now)
 {
     int side;
-    if(ring.side){
-        if(ring.stage==RING_STAGE_INSIDE&&(uint32_t)(now-ring.stage_ms)>=CAR_RING_INSIDE_MAX_MS){
+    /* 运动门控：只有 car_mode==RUN 且车在动时才允许触发/维持环岛状态。
+     * 静止摆在环岛口、或推车时，画面同样满足“黑岛 + 单侧丢线”，
+     * 会把环岛状态提前点亮（run002/003 起步就 element=3 正是这个原因），
+     * 一起步就按环岛打角直接跑偏。 */
+    if(car_mode!=CAR_RUN||(car_speed_left+car_speed_right)<CAR_RING_MIN_SPEED_SUM){
+        if(ring.side){
             ring.side=0;ring.stage=RING_STAGE_IDLE;
             ring.cooldown_until=now+CAR_RING_COOLDOWN_MS;
+        }
+        ring.votes_med=0;
+        return;
+    }
+    if(ring.side){
+        if(ring.stage==RING_STAGE_INSIDE&&
+           ((uint32_t)(car_distance-ring.dist0)>=CAR_RING_INSIDE_COUNTS||
+            (uint32_t)(now-ring.stage_ms)>=CAR_RING_INSIDE_MAX_MS)){
+            /* 环内走满 INSIDE_COUNTS（或安全超时）：进 EXIT，用补线+偏置把出环弧线走完，
+             * 不再像 v4 那样一看到岛边线消失就提前退出（那会在环中间就把车拉直）。 */
+            ring.stage=RING_STAGE_EXIT;ring.stage_ms=now;
+            ring.exit_dist0=car_distance;
+            ring.carry=previous_error;ring.exit_ready=0;
         }
         return;
     }
     if(now<ring.cooldown_until)return;
     if(o->zebra)return;
-    side=ring_evidence();
+    /* 组合判据（新）：黑岛特征 + 单侧丢线，连续 CAR_RING_MEDIUM_CONFIRM_FRAMES 帧。
+     * - 黑岛只在真环岛中心出现，普通弯道/十字没有 → 压掉边线判据 20~50% 的误触发；
+     * - 单侧丢线给出“已经到环岛口”和“哪一侧是环”，边线稳定判据只作为补充。 */
+    if(!o->ring_cand){ring.votes_med=0;return;}
+    side=ring_open_side();
+    if(!side)side=ring_evidence();
     if(!side){ring.votes_med=0;return;}
     if(ring.votes_med<255)ring.votes_med++;
     if(ring.votes_med>=CAR_RING_MEDIUM_CONFIRM_FRAMES){
         ring.side=(int8_t)side;ring.stage=RING_STAGE_ENTER;ring.stage_ms=now;
-        ring.votes_med=0;ring.peak_valid=0;ring.peak=0;ring.trust_side=(int8_t)side;
+        ring.dist0=car_distance;ring.exit_dist0=car_distance;
+        ring.votes_med=0;ring.peak_valid=0;ring.peak=0;ring.enter_ready=0;ring.trust_side=(int8_t)side;
     }
 }
 
@@ -342,7 +382,7 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
 {
     int y,n,j,best,contrast,valid=0,weight_sum=0;
     int wide_both=0,open_l=0,open_r=0,split_rows=0,normal_rows=0;
-    int split_vote=0;
+    int split_vote=0,ring_hint=0;
     float center=CAR_IMAGE_W*0.5f,weighted=0;
     float curv_far=0,curv_near=0;
     int curv_far_n=0,curv_near_n=0;
@@ -469,10 +509,19 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
         ring_ahead_drift=bounded?(maxc-minc):255;
         ring_straight_ahead=(uint8_t)(bounded>=CAR_RING_AHEAD_MIN_ROWS&&ring_ahead_drift<=CAR_RING_AHEAD_STRAIGHT_PX);
     }
-    o->ring_cand=ring_island_scan(im);   /* 环岛特征：始终计算（显示/记录用） */
+    /* 黑岛特征：环岛中心“被白路包围的黑色岛”。现在它是环岛触发的主证据
+     * （原来只在 CAR_RING_ENABLE=0 时用来显示/记录；现在常开，和控制共用）。 */
+    o->ring_cand=ring_island_scan(im);
     /* ---- 元素识别 ---- */
     ring_split_rows=split_rows;
-    cross_count=(CAR_CROSS_ENABLE && wide_both>=CAR_CROSS_WIDE_ROWS && split_rows<6)?cross_count+1:0; /* 十字：白路横贯整幅的行数 */
+    /* 环岛口仲裁：黑岛 + 单侧丢线 = 环岛口候选。此时禁止十字判据计数，
+     * 否则十字会先按“锁存直行”抢走环岛口（166~169 次数据里环岛口 element=1 已证实）。 */
+    {
+        int hint_l=ring_left_lost>=CAR_RING_LOST_MIN_ROWS&&ring_right_lost<CAR_RING_OTHER_LOST_MAX_ROWS;
+        int hint_r=ring_right_lost>=CAR_RING_LOST_MIN_ROWS&&ring_left_lost<CAR_RING_OTHER_LOST_MAX_ROWS;
+        ring_hint=CAR_RING_ENABLE&&((ring.side!=0)||(o->ring_cand&&(hint_l||hint_r)));
+    }
+    cross_count=(CAR_CROSS_ENABLE && !ring_hint && wide_both>=CAR_CROSS_WIDE_ROWS && split_rows<6)?cross_count+1:0; /* 十字：白路横贯整幅的行数（环岛口候选时不判十字） */
     hole_count=(CAR_OBSTACLE_ENABLE && split_rows>=5 && wide_both<10 && open_l<14 && open_r<14)?hole_count+1:0;
     if(!ring.side)ring_save_ref(o,now);
     if(CAR_RING_ENABLE){ring_update(o,now);ring_edge_push();}   /* 环岛状态机 + 边线历史（用于“另一侧是否稳定”判断） */
@@ -501,8 +550,11 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
         int idx;
         ring_diag_at=now;
         idx=ring.side<0?0:(ring.side>0?1:(ring_diag_flip=!ring_diag_flip));
-        /* stage=环岛状态机阶段(0/1/2)；needed 列=环岛特征 ring_cand(0/1)；其余为边线统计 */
-        run_log_ring(now,(uint8_t)ring.stage,ring.votes,ring_ev_open[idx],ring_ev_notch[idx],ring_ev_opp[idx],(uint8_t)(o->ring_cand?1u:0u),(uint8_t)idx,ring_ev_far[idx],(uint8_t)clampi(ring_split_rows,0,255));
+        /* stage：9=只看到黑岛（未进环控制）、1=ENTER、2=INSIDE、0=无；
+         * votes=触发确认帧数（votes_med），调触发门槛就看这一列。 */
+        run_log_ring(now,ring.side?(uint8_t)ring.stage:(o->ring_cand?9u:0u),
+                     ring.side?ring.votes_med:(o->ring_cand?1u:0u),
+                     ring_ev_open[idx],ring_ev_notch[idx],ring_ev_opp[idx],ring_ev_match[idx],(uint8_t)idx,ring_ev_far[idx],(uint8_t)clampi(ring_split_rows,0,255));
     }
 #endif
     o->valid=(uint8_t)(contrast>=CAR_MIN_CONTRAST && valid>=CAR_MIN_VALID_ROWS && weight_sum>0);
@@ -542,35 +594,38 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
      * INSIDE：以岛边缘为可信边补出另一侧线取中线，沿岛边缘拐进环内；
      * 补线失败时用保守打角兜底。 */
     if(ring.side){
-        float w=road_width[CAR_LOOKAHEAD_ROW];
         ring_pick_trust(o);
         if(ring.stage==RING_STAGE_ENTER){
-            float mid=0.0f;int have=0;
-            if(ring.side<0){ if(edge_rows_r>=CAR_RING_EDGE_MIN_ROWS){mid=edge_avg_r-w*0.5f;have=1;} }
-            else{ if(edge_rows_l>=CAR_RING_EDGE_MIN_ROWS){mid=edge_avg_l+w*0.5f;have=1;} }
-            if(have)previous_error=clampf(mid-CAR_IMAGE_W*0.5f,-CAR_STEER_ERR_LIMIT_PX,CAR_STEER_ERR_LIMIT_PX);
-            else previous_error*=0.6f;
+            int island_rows=(ring.side<0)?edge_rows_l:edge_rows_r;
+            uint32_t el=(uint32_t)(now-ring.stage_ms);
+            /* 不再用“对侧边线 - 路宽模型”硬算中线：环岛口附近没丢的那条边线本身在快速变化，
+             * 这样算出的中心会短暂指向前进方向的反面，表现为“先往反方向打一下再拐正”。
+             * 现在 ENTER 只做两件事：
+             *   1) 岛边线还没出现 → 保持当前打角并缓慢回正，走直线（不产生反向假动作）；
+             *   2) 连续 CAR_RING_ENTER_READY_FRAMES 帧看到岛边线 → 进 INSIDE，用岛边线补线拐进环。 */
+            /* 朝环岛侧主动打角：环岛口处“中线”本身不可靠（岛边线与外侧边线的宽度差很多），
+             * 只靠补线会算成直行甚至反打（实测 run001 环岛口 error=+16，方向朝直道）。
+             * 这里直接用固定偏置把车头带进环口，方向 = ring.side。 */
+            previous_error=clampf((float)ring.side*CAR_RING_ENTER_BIAS_PX,
+                                  -CAR_STEER_ERR_LIMIT_PX,CAR_STEER_ERR_LIMIT_PX);
             lost_frames=0;o->valid=1;
-            {
-                int island_rows=(ring.side<0)?edge_rows_l:edge_rows_r;
-                float island_avg=(ring.side<0)?edge_avg_l:edge_avg_r;
-                if(island_rows>=CAR_RING_EDGE_MIN_ROWS){
-                    if(!ring.peak_valid){ring.peak=island_avg;ring.peak_valid=1;}
-                    else if(island_avg>ring.peak)ring.peak=island_avg;
-                    else if((ring.peak-island_avg)>=CAR_RING_PEAK_FALL_PX&&
-                            (uint32_t)(now-ring.stage_ms)>=CAR_RING_ENTER_MIN_MS){
-                        ring.stage=RING_STAGE_INSIDE;ring.stage_ms=now;ring.peak_valid=0;
-                    }
-                }
-            }
-            if(ring.stage==RING_STAGE_ENTER&&(uint32_t)(now-ring.stage_ms)>=CAR_RING_ENTER_MAX_MS){
-                ring.stage=RING_STAGE_INSIDE;ring.stage_ms=now;ring.peak_valid=0;
+            if(island_rows>=CAR_RING_EDGE_MIN_ROWS){
+                if(ring.enter_ready<CAR_RING_ENTER_READY_FRAMES)ring.enter_ready++;
+                else{ring.stage=RING_STAGE_INSIDE;ring.stage_ms=now;ring.peak_valid=0;ring.enter_ready=0;ring.inside_lost=0;}
+            }else ring.enter_ready=0;
+            if(ring.stage==RING_STAGE_ENTER&&el>=CAR_RING_ENTER_MAX_MS){
+                ring.stage=RING_STAGE_INSIDE;ring.stage_ms=now;ring.peak_valid=0;ring.enter_ready=0;
             }
         }
         if(ring.stage==RING_STAGE_INSIDE){
             float gerr;
             ring.trust_side=ring.side;   /* 以岛边缘为可信边：左环信左线补右线，右环反之 */
-            if(ring_guide(o,&gerr)){previous_error=gerr;lost_frames=0;o->valid=1;}
+            if(ring_guide(o,&gerr)){
+                /* 补线只提供基准，再叠加朝环侧的偏置，保证沿环内侧持续转 */
+                previous_error=clampf(gerr+(float)ring.side*CAR_RING_INSIDE_BIAS_PX,
+                                      -CAR_STEER_ERR_LIMIT_PX,CAR_STEER_ERR_LIMIT_PX);
+                lost_frames=0;o->valid=1;
+            }
             else{
                 uint32_t el=(uint32_t)(now-ring.stage_ms);
                 if(el<CAR_RING_INSIDE_BIAS_MS){
@@ -578,6 +633,28 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
                     previous_error=ring.side*CAR_RING_INSIDE_BIAS_PX*k;
                     lost_frames=0;o->valid=1;
                 }
+            }
+            /* 每帧锁存环内打角（出环补线失败时用它继续按环曲率带出） */
+            ring.carry=previous_error;
+        }
+        if(ring.stage==RING_STAGE_EXIT){
+            float gerr=0.0f;
+            uint32_t el;
+            /* 出环补线：岛边线没了，只剩外侧边线 → 用外侧边线补出内侧（trust 取反），
+             * 再叠加朝环侧的小偏置把出环弧线走完；补线失败时用环内锁存的打角。 */
+            ring.trust_side=(int8_t)(-ring.side);
+            el=(uint32_t)(now-ring.stage_ms);
+            if(ring_guide(o,&gerr))
+                previous_error=clampf(gerr+(float)ring.side*CAR_RING_EXIT_BIAS_PX,
+                                      -CAR_STEER_ERR_LIMIT_PX,CAR_STEER_ERR_LIMIT_PX);
+            else
+                previous_error=clampf(ring.carry+(float)ring.side*CAR_RING_EXIT_BIAS_PX,
+                                      -CAR_STEER_ERR_LIMIT_PX,CAR_STEER_ERR_LIMIT_PX);
+            lost_frames=0;o->valid=1;
+            if((uint32_t)(car_distance-ring.exit_dist0)>=CAR_RING_EXIT_COUNTS||el>=CAR_RING_EXIT_MS){
+                ring.side=0;ring.stage=RING_STAGE_IDLE;
+                ring.inside_lost=ring.exit_ready=0;
+                ring.cooldown_until=now+CAR_RING_COOLDOWN_MS;
             }
         }
     }
