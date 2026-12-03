@@ -28,11 +28,6 @@ static float speed_filt_l,speed_filt_r;   /* 测速一阶低通后的值，只�
 static pid_param_t left_pid,right_pid;
 static uint8_t key_count[4],key_down[4];
 static const gpio_pin_enum key_pin[4]={CAR_KEY_START,CAR_KEY_STOP,CAR_KEY_FASTER,CAR_KEY_SLOWER};
-#if CAR_BUZZER_ENABLE
-static uint8_t buzzer_wanted;    /* 1=本帧识别到环岛，需要鸣叫 */
-static uint8_t buzzer_phase;     /* 鸣叫节拍计数（10ms 单位） */
-#endif
-
 
 static float limit(float v,float lo,float hi){return v<lo?lo:(v>hi?hi:v);}
 static void motor_off(void)
@@ -80,19 +75,12 @@ void car_hardware_init(void)
     pwm_init(CAR_SERVO_PWM,CAR_SERVO_HZ,(uint32)(CAR_SERVO_CENTER_US*CAR_SERVO_HZ*PWM_DUTY_MAX/1000000.0f));
 #endif
     for(k=0;k<4;k++)gpio_init(key_pin[k],GPI,GPIO_HIGH,GPI_PULL_UP);
-#if CAR_BUZZER_ENABLE
-    gpio_init(CAR_BUZZER_PIN,GPO,CAR_BUZZER_ACTIVE_HIGH?GPIO_LOW:GPIO_HIGH,GPO_PUSH_PULL);
-#endif
     reset_pid();
 }
 
 /* ISR consumes one coherent result; publish with a very short critical section. */
 void car_publish_frame(const track_result_t *f)
 {
-#if CAR_BUZZER_ENABLE
-    /* 识别到环岛（黑岛特征 或 已进入环岛状态）→ 让蜂鸣器叫 */
-    buzzer_wanted=(uint8_t)((f->ring_cand||f->element==TRACK_RING_LEFT||f->element==TRACK_RING_RIGHT)?1u:0u);
-#endif
     uint32_t mask=interrupt_global_disable();
     frame_error=f->error;frame_curvature=f->curvature;frame_speed_factor=f->speed_factor;
     frame_good=f->valid;frame_zebra=f->zebra;
@@ -144,17 +132,6 @@ static float forward_pid(pid_param_t *p,float target,float real)
 
 static void control_tick_10ms(void)
 {
-#if CAR_BUZZER_ENABLE
-    /* 蜂鸣器节拍：环岛时 80ms 响 / 80ms 停，非环岛静音；不阻塞控制 */
-    {
-        uint8_t on=0;
-        if(buzzer_wanted){
-            buzzer_phase=(uint8_t)((buzzer_phase+1u)%(CAR_BUZZER_ON_MS+CAR_BUZZER_OFF_MS));
-            on=(uint8_t)(buzzer_phase<CAR_BUZZER_ON_MS);
-        }else buzzer_phase=0;
-        gpio_set_level(CAR_BUZZER_PIN,(CAR_BUZZER_ACTIVE_HIGH?on:!on)?GPIO_HIGH:GPIO_LOW);
-    }
-#endif
     float left_target,right_target,diff,wanted,steer_err;
     int l=CAR_ENCODER_LEFT_SIGN*(int)encoder_get_count(CAR_LEFT_ENCODER),r;
     encoder_clear_count(CAR_LEFT_ENCODER);
