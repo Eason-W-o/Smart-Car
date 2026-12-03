@@ -366,6 +366,30 @@ static int ring_island_center(const track_result_t *o,float *err)
         if(wt<=0)continue;
         sum+=c*(float)wt;rows++;
     }
+    if(rows>=3){
+        *err=clampf(sum/(float)rows-CAR_IMAGE_W*0.5f,-CAR_STEER_ERR_LIMIT_PX,CAR_STEER_ERR_LIMIT_PX);
+        return 1;
+    }
+    /* 内侧（岛边）不可用：改用外侧边线 − 半带宽（环内白带外侧边界通常可见） */
+    sum=0.0f;rows=0;
+    for(y=CAR_LOOKAHEAD_ROW-CAR_RING_BAND_WIDE;
+        y<=CAR_LOOKAHEAD_ROW+CAR_RING_BAND_WIDE;y++){
+        int wt;
+        float c;
+        if(y<0||y>=CAR_IMAGE_H)continue;
+        if(!row_seen[y])continue;
+        if(o->right[y]>=CAR_IMAGE_W-2&&o->left[y]<=1)continue;
+        if(ring.side<0){
+            if(o->right[y]>=CAR_IMAGE_W-2)continue;
+            c=(float)o->right[y]-med_w*0.5f;
+        }else{
+            if(o->left[y]<=1)continue;
+            c=(float)o->left[y]+med_w*0.5f;
+        }
+        wt=CAR_RING_BAND_WIDE+1-abs(y-CAR_LOOKAHEAD_ROW);
+        if(wt<=0)continue;
+        sum+=c*(float)wt;rows++;
+    }
     if(rows<3)return 0;
     *err=clampf(sum/(float)rows-CAR_IMAGE_W*0.5f,-CAR_STEER_ERR_LIMIT_PX,CAR_STEER_ERR_LIMIT_PX);
     return 1;
