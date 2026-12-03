@@ -150,7 +150,7 @@
 #define CAR_RING_ENTER_MAX_MS       900u    /* ENTER 阶段最长等待时间（等岛边线出现），超时强制进 INSIDE */
 #define CAR_RING_ENTER_READY_FRAMES  2      /* ENTER 阶段连续看到岛边线这么多帧 → 进 INSIDE 开始按岛边线拐进环 */
 #define CAR_RING_PEAK_FALL_PX       3.0f    /* 信边线从峰值回落超过该值 → 认为已过环岛口，开始补线走中线（3px 更容易满足） */
-#define CAR_RING_ENTER_BIAS_PX      45.0f   /* ENTER 阶段朝环岛的固定打角（等效误差 px，方向=ring.side）；45×2.95≈133us。环岛口靠补线算方向会反/直行，必须靠它主动拐进去 */
+#define CAR_RING_ENTER_BIAS_PX      38.0f   /* ENTER 阶段朝环岛的固定打角（等效误差 px，方向=ring.side）；45×2.95≈133us。环岛口靠补线算方向会反/直行，必须靠它主动拐进去 */
 #define CAR_RING_MIN_SPEED_SUM      40      /* 触发环岛要求左右轮速度之和下限（计数/10ms）；静止摆放时画面同样满足判据，必须用运动门控 */
 #define CAR_RING_INSIDE_COUNTS      26000u  /* 触发→出环口的编码器计数：v3 实测整段环岛 24000~30000 计数，取 24000 进 EXIT */
 #define CAR_RING_INSIDE_MAX_MS      4000u   /* INSIDE 安全超时（计数走满前防卡死） */
@@ -159,10 +159,9 @@
 #define CAR_RING_EXIT_MS            2500u   /* EXIT 安全超时 */
 #define CAR_RING_ISLAND_MEMORY_MS   400u    /* 黑岛“最近看到”记忆时间：岛和单侧丢线不必同一帧出现 */
 #define CAR_RING_SIDE_MEMORY_MS     350u    /* 单侧丢线记忆时间 */
-#define CAR_RING_EXIT_BLEND_MS      300u
-#define CAR_RING_CROSS_BLOCK_MS     600u    /* 十字通过期间及结束后这段时间禁止环岛触发，防止十字被环岛抢走 */    /* 出环结束后把环内打角平滑过渡到正常巡线的时间 */
+#define CAR_RING_EXIT_BLEND_MS      300u    /* 出环结束后把环内打角平滑过渡到正常巡线的时间 */
 #define CAR_RING_INSIDE_BIAS_MS     800u    /* 进环后继续向环内维持打角的时间，毫秒；防止打角时间一到就回正 */
-#define CAR_RING_INSIDE_BIAS_PX     30.0f   /* 环内继续向环侧的附加偏差，像素 */
+#define CAR_RING_INSIDE_BIAS_PX     24.0f   /* 环内继续向环侧的附加偏差，像素 */
 #define CAR_RING_GUIDE_MIN_WEIGHT   8       /* （旧）环内重建中线权重下限 */
 #define CAR_OBSTACLE_ENABLE         0       /* 障碍/断路分支识别：1=启用，0=关闭（本阶段关闭） */
 #define CAR_OBSTACLE_SIDE           0       /* 绕行方向：0=自动选较宽白色分支；-1=左；+1=右 */

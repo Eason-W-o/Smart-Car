@@ -21,6 +21,7 @@ static float cross_latch;   /* 十字里锁存的偏差（进入十字瞬间）�
 static int ring_split_rows;   /* 本帧“白路被岛切成两段”的行数（诊断用） */
 static int ring_left_lost, ring_right_lost;          /* 检测带内左右边线“丢线”行数 */
 static int ring_ahead_rows, ring_ahead_drift;        /* 前方直行带内有效行数 / 中线漂移 */
+static int frame_wide_both, frame_cross_ready;         /* 本帧十字候选（供环岛触发仲裁） */
 static uint8_t ring_straight_ahead;                  /* 1=正前方有直行路段 */
 static float edge_avg_l,edge_avg_r;                 /* 检测带内左右边线平均位置 */
 static int   edge_rows_l,edge_rows_r;               /* 检测带内左右边线可见行数 */
@@ -47,7 +48,6 @@ static struct {
     uint8_t ref_left[CAR_IMAGE_H], ref_right[CAR_IMAGE_H]; /* 0=该行无基准 */
     uint32_t stage_ms, ref_ms, cooldown_until;
     uint32_t island_ms, side_ms, exit_end_ms;   /* 黑岛/单侧丢线“最近看到”时间、出环结束时间 */
-    uint32_t cross_until;                       /* 十字结束后的环岛禁触发截止时间 */
     int8_t   last_side;                          /* 最近一次判出的环岛侧 */
     float    exit_carry;                         /* 出环结束时的打角，用于平滑过渡 */
 } ring;
@@ -229,12 +229,8 @@ static void ring_update(const track_result_t *o,uint32_t now)
     }
     if(now<ring.cooldown_until)return;
     if(o->zebra)return;
-    /* 十字正在通过 / 刚通过：都不允许触发环岛。
-     * 实测（177 次）：环岛口会被十字判据先抓走（element=1 直线锁存），
-     * 环岛只能等过了口才触发，此时已经错过入环点；同时十字出口的单侧丢线+黑岛误亮会假触发。 */
-    if(active==TRACK_CROSS){ring.cross_until=now+CAR_RING_CROSS_BLOCK_MS;ring.votes_med=0;return;}
-    if(ring.cross_until&&(int32_t)(now-ring.cross_until)<0){ring.votes_med=0;return;}
-    /* 组合判据（2026-12-03 调）：黑岛 + 单侧丢线不必同帧出现，用“最近看到”的记忆窗口。 */
+    /* 组合判据（2026-12-03 调）：黑岛 + 单侧丢线不必同帧出现，用“最近看到”的记忆窗口。
+     * 原因：岛要拍到才亮几帧、单侧丢线又在另一个时刻出现，要求同帧会让大多数环岛口进不去。 */
     if(o->ring_cand)ring.island_ms=now;
     side=ring_open_side();
     if(!side)side=ring_evidence();
@@ -244,6 +240,8 @@ static void ring_update(const track_result_t *o,uint32_t now)
     {
         uint8_t have_island=(ring.island_ms&&(uint32_t)(now-ring.island_ms)<=CAR_RING_ISLAND_MEMORY_MS);
         uint8_t have_side  =(ring.side_ms&&(uint32_t)(now-ring.side_ms)<=CAR_RING_SIDE_MEMORY_MS);
+        /* 十字主判据成立时不抢环岛（十字也是宽白区，黑岛检测可能误亮） */
+        if(frame_cross_ready){ring.votes_med=0;return;}
         if(!have_island&&!have_side){ring.votes_med=0;return;}
         if(!have_island||!have_side)return;   /* 只有一半证据：保留记忆，不计数也不清零 */
         if(ring.votes_med<255)ring.votes_med++;
@@ -535,7 +533,9 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
     {
         int hint_l=ring_left_lost>=CAR_RING_LOST_MIN_ROWS&&ring_right_lost<CAR_RING_OTHER_LOST_MAX_ROWS;
         int hint_r=ring_right_lost>=CAR_RING_LOST_MIN_ROWS&&ring_left_lost<CAR_RING_OTHER_LOST_MAX_ROWS;
-        ring_hint=CAR_RING_ENABLE&&((ring.side!=0)||(o->ring_cand&&(hint_l||hint_r)));
+        frame_wide_both=wide_both;
+        frame_cross_ready=(wide_both>=CAR_CROSS_WIDE_ROWS&&split_rows<6);
+        ring_hint=CAR_RING_ENABLE&&((ring.side!=0)||(o->ring_cand&&(hint_l||hint_r)&&!frame_cross_ready));
     }
     cross_count=(CAR_CROSS_ENABLE && !ring_hint && wide_both>=CAR_CROSS_WIDE_ROWS && split_rows<8)?cross_count+1:0; /* 十字：白路横贯整幅的行数（环岛口候选时不判十字） */
     hole_count=(CAR_OBSTACLE_ENABLE && split_rows>=5 && wide_both<10 && open_l<14 && open_r<14)?hole_count+1:0;
@@ -632,7 +632,7 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
             previous_error=clampf((float)ring.side*CAR_RING_ENTER_BIAS_PX,
                                   -CAR_STEER_ERR_LIMIT_PX,CAR_STEER_ERR_LIMIT_PX);
             lost_frames=0;o->valid=1;
-            if(island_rows>=CAR_RING_EDGE_MIN_ROWS&&el>=CAR_RING_ENTER_MIN_MS){
+            if(island_rows>=CAR_RING_EDGE_MIN_ROWS){
                 if(ring.enter_ready<CAR_RING_ENTER_READY_FRAMES)ring.enter_ready++;
                 else{ring.stage=RING_STAGE_INSIDE;ring.stage_ms=now;ring.peak_valid=0;ring.enter_ready=0;ring.inside_lost=0;}
             }else ring.enter_ready=0;
@@ -650,9 +650,12 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
                 lost_frames=0;o->valid=1;
             }
             else{
-                /* 补线失败：持续朝环侧打角，不能松舵（5 次实测里“进不去”都是这里松舵后直行） */
-                previous_error=ring.side*CAR_RING_INSIDE_BIAS_PX;
-                lost_frames=0;o->valid=1;
+                uint32_t el=(uint32_t)(now-ring.stage_ms);
+                if(el<CAR_RING_INSIDE_BIAS_MS){
+                    float k=1.0f-(float)el/(float)CAR_RING_INSIDE_BIAS_MS;
+                    previous_error=ring.side*CAR_RING_INSIDE_BIAS_PX*k;
+                    lost_frames=0;o->valid=1;
+                }
             }
             /* 每帧锁存环内打角（出环补线失败时用它继续按环曲率带出） */
             ring.carry=previous_error;
