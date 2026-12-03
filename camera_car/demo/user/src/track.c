@@ -21,6 +21,7 @@ static float cross_latch;   /* 十字里锁存的偏差（进入十字瞬间）�
 static int ring_split_rows;   /* 本帧“白路被岛切成两段”的行数（诊断用） */
 static int ring_left_lost, ring_right_lost;          /* 检测带内左右边线“丢线”行数 */
 static int ring_ahead_rows, ring_ahead_drift;        /* 前方直行带内有效行数 / 中线漂移 */
+static int frame_wide_both, frame_cross_ready;         /* 本帧十字候选（供环岛触发仲裁） */
 static uint8_t ring_straight_ahead;                  /* 1=正前方有直行路段 */
 static float edge_avg_l,edge_avg_r;                 /* 检测带内左右边线平均位置 */
 static int   edge_rows_l,edge_rows_r;               /* 检测带内左右边线可见行数 */
@@ -46,6 +47,9 @@ static struct {
     float peak;                       /* ENTER 阶段信边线（左环=左线）弧度的峰值 */
     uint8_t ref_left[CAR_IMAGE_H], ref_right[CAR_IMAGE_H]; /* 0=该行无基准 */
     uint32_t stage_ms, ref_ms, cooldown_until;
+    uint32_t island_ms, side_ms, exit_end_ms;   /* 黑岛/单侧丢线“最近看到”时间、出环结束时间 */
+    int8_t   last_side;                          /* 最近一次判出的环岛侧 */
+    float    exit_carry;                         /* 出环结束时的打角，用于平滑过渡 */
 } ring;
 
 static float clampf(float x,float lo,float hi) { return x<lo?lo:(x>hi?hi:x); }
@@ -225,18 +229,28 @@ static void ring_update(const track_result_t *o,uint32_t now)
     }
     if(now<ring.cooldown_until)return;
     if(o->zebra)return;
-    /* 组合判据（新）：黑岛特征 + 单侧丢线，连续 CAR_RING_MEDIUM_CONFIRM_FRAMES 帧。
-     * - 黑岛只在真环岛中心出现，普通弯道/十字没有 → 压掉边线判据 20~50% 的误触发；
-     * - 单侧丢线给出“已经到环岛口”和“哪一侧是环”，边线稳定判据只作为补充。 */
-    if(!o->ring_cand){ring.votes_med=0;return;}
+    /* 组合判据（2026-12-03 调）：黑岛 + 单侧丢线不必同帧出现，用“最近看到”的记忆窗口。
+     * 原因：岛要拍到才亮几帧、单侧丢线又在另一个时刻出现，要求同帧会让大多数环岛口进不去。 */
+    if(o->ring_cand)ring.island_ms=now;
     side=ring_open_side();
     if(!side)side=ring_evidence();
-    if(!side){ring.votes_med=0;return;}
-    if(ring.votes_med<255)ring.votes_med++;
-    if(ring.votes_med>=CAR_RING_MEDIUM_CONFIRM_FRAMES){
-        ring.side=(int8_t)side;ring.stage=RING_STAGE_ENTER;ring.stage_ms=now;
-        ring.dist0=car_distance;ring.exit_dist0=car_distance;
-        ring.votes_med=0;ring.peak_valid=0;ring.peak=0;ring.enter_ready=0;ring.trust_side=(int8_t)side;
+    if(!side&&edge_rows_l<=CAR_RING_EDGE_LOST_ROWS&&edge_rows_r>=CAR_RING_EDGE_MIN_ROWS)side=-1;
+    if(!side&&edge_rows_r<=CAR_RING_EDGE_LOST_ROWS&&edge_rows_l>=CAR_RING_EDGE_MIN_ROWS)side=1;
+    if(side){ring.side_ms=now;ring.last_side=(int8_t)side;}
+    {
+        uint8_t have_island=(ring.island_ms&&(uint32_t)(now-ring.island_ms)<=CAR_RING_ISLAND_MEMORY_MS);
+        uint8_t have_side  =(ring.side_ms&&(uint32_t)(now-ring.side_ms)<=CAR_RING_SIDE_MEMORY_MS);
+        /* 十字主判据成立时不抢环岛（十字也是宽白区，黑岛检测可能误亮） */
+        if(frame_cross_ready){ring.votes_med=0;return;}
+        if(!have_island&&!have_side){ring.votes_med=0;return;}
+        if(!have_island||!have_side)return;   /* 只有一半证据：保留记忆，不计数也不清零 */
+        if(ring.votes_med<255)ring.votes_med++;
+        if(ring.votes_med>=CAR_RING_MEDIUM_CONFIRM_FRAMES){
+            ring.side=ring.last_side?ring.last_side:(int8_t)side;
+            ring.stage=RING_STAGE_ENTER;ring.stage_ms=now;
+            ring.dist0=car_distance;ring.exit_dist0=car_distance;
+            ring.votes_med=0;ring.peak_valid=0;ring.peak=0;ring.enter_ready=0;ring.trust_side=ring.side;
+        }
     }
 }
 
@@ -519,9 +533,11 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
     {
         int hint_l=ring_left_lost>=CAR_RING_LOST_MIN_ROWS&&ring_right_lost<CAR_RING_OTHER_LOST_MAX_ROWS;
         int hint_r=ring_right_lost>=CAR_RING_LOST_MIN_ROWS&&ring_left_lost<CAR_RING_OTHER_LOST_MAX_ROWS;
-        ring_hint=CAR_RING_ENABLE&&((ring.side!=0)||(o->ring_cand&&(hint_l||hint_r)));
+        frame_wide_both=wide_both;
+        frame_cross_ready=(wide_both>=CAR_CROSS_WIDE_ROWS&&split_rows<6);
+        ring_hint=CAR_RING_ENABLE&&((ring.side!=0)||(o->ring_cand&&(hint_l||hint_r)&&!frame_cross_ready));
     }
-    cross_count=(CAR_CROSS_ENABLE && !ring_hint && wide_both>=CAR_CROSS_WIDE_ROWS && split_rows<6)?cross_count+1:0; /* 十字：白路横贯整幅的行数（环岛口候选时不判十字） */
+    cross_count=(CAR_CROSS_ENABLE && !ring_hint && wide_both>=CAR_CROSS_WIDE_ROWS && split_rows<8)?cross_count+1:0; /* 十字：白路横贯整幅的行数（环岛口候选时不判十字） */
     hole_count=(CAR_OBSTACLE_ENABLE && split_rows>=5 && wide_both<10 && open_l<14 && open_r<14)?hole_count+1:0;
     if(!ring.side)ring_save_ref(o,now);
     if(CAR_RING_ENABLE){ring_update(o,now);ring_edge_push();}   /* 环岛状态机 + 边线历史（用于“另一侧是否稳定”判断） */
@@ -550,11 +566,18 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
         int idx;
         ring_diag_at=now;
         idx=ring.side<0?0:(ring.side>0?1:(ring_diag_flip=!ring_diag_flip));
-        /* stage：9=只看到黑岛（未进环控制）、1=ENTER、2=INSIDE、0=无；
-         * votes=触发确认帧数（votes_med），调触发门槛就看这一列。 */
+        /* 2026-12-03 诊断改造（字段含义看 docs/环岛诊断字段说明.md）：
+         * stage=环岛状态机(0/1/2/3，未进环但看到岛=9)；votes=触发票数；
+         * misses=左丢线行数, both=右丢线行数, gap=左可见行数, turn=右可见行数,
+         * needed=环岛侧(0无/1左/2右), reason=黑岛标志, relatched=触发后走过的距离/100计数,
+         * p2_reason 恒为 0（预留）。 */
         run_log_ring(now,ring.side?(uint8_t)ring.stage:(o->ring_cand?9u:0u),
                      ring.side?ring.votes_med:(o->ring_cand?1u:0u),
-                     ring_ev_open[idx],ring_ev_notch[idx],ring_ev_opp[idx],ring_ev_match[idx],(uint8_t)idx,ring_ev_far[idx],(uint8_t)clampi(ring_split_rows,0,255));
+                     (uint8_t)clampi(ring_left_lost,0,255),(uint8_t)clampi(ring_right_lost,0,255),
+                     (uint8_t)clampi(edge_rows_l,0,255),(uint8_t)clampi(edge_rows_r,0,255),
+                     (uint8_t)(ring.side<0?1u:(ring.side>0?2u:0u)),
+                     (uint8_t)(o->ring_cand?1u:0u),
+                     (uint8_t)clampi((int)((car_distance-ring.dist0)/100),0,255));
     }
 #endif
     o->valid=(uint8_t)(contrast>=CAR_MIN_CONTRAST && valid>=CAR_MIN_VALID_ROWS && weight_sum>0);
@@ -652,11 +675,17 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
                                       -CAR_STEER_ERR_LIMIT_PX,CAR_STEER_ERR_LIMIT_PX);
             lost_frames=0;o->valid=1;
             if((uint32_t)(car_distance-ring.exit_dist0)>=CAR_RING_EXIT_COUNTS||el>=CAR_RING_EXIT_MS){
+                ring.exit_carry=previous_error;ring.exit_end_ms=now;
                 ring.side=0;ring.stage=RING_STAGE_IDLE;
                 ring.inside_lost=ring.exit_ready=0;
                 ring.cooldown_until=now+CAR_RING_COOLDOWN_MS;
             }
         }
+    }
+    /* 出环结束：把环内打角平滑过渡到正常巡线，避免突然回正导致沿切线冲出赛道 */
+    if(!ring.side&&ring.exit_end_ms&&(uint32_t)(now-ring.exit_end_ms)<=CAR_RING_EXIT_BLEND_MS){
+        float bk=(float)(uint32_t)(now-ring.exit_end_ms)/(float)CAR_RING_EXIT_BLEND_MS;
+        previous_error=ring.exit_carry*(1.0f-bk)+previous_error*bk;
     }
     o->error=previous_error;
     o->confidence=(uint8_t)clampi(valid*100/(2*CAR_LOOKAHEAD_HALF_WINDOW+1),0,100);
