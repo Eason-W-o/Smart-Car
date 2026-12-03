@@ -188,6 +188,13 @@
 #define CAR_ASSISTANT_IMAGE_ENABLE  0       /* SeekFree Assistant V1 grayscale camera stream */
 #define CAR_ASSISTANT_WIRELESS      1       /* Use the UART8 wireless module */
 #define CAR_RUN_LOG_ENABLE          1       /* Automatic run recorder over UART8 */
+/* ---- 蜂鸣器（RT1064 主板板载，原理图：BEEP 经三极管驱动，控制脚 B11） ---- */
+#define CAR_BUZZER_ENABLE           1       /* 1=识别到环岛时蜂鸣器响 */
+#define CAR_BUZZER_PIN              B11     /* 蜂鸣器控制脚（原理图 B11） */
+#define CAR_BUZZER_ACTIVE_HIGH      1       /* 1=高电平响（NPN 低边驱动）；若反了改成 0 */
+#define CAR_BUZZER_ON_MS            80      /* 响的时长（10ms 周期计数） */
+#define CAR_BUZZER_OFF_MS           80      /* 停的时长 */
+
 #define CAR_RUN_LOG_IMAGE_MS        100u   /* 图像采样间隔，毫秒；图像占链路大头，放慢到 1200ms 保遥测不丢样 */
 #if CAR_RUN_LOG_ENABLE && (CAR_ASSISTANT_IMAGE_ENABLE || !CAR_ASSISTANT_WIRELESS)
 #error "Run recorder and assistant image require separate UART streams"
