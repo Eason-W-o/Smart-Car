@@ -469,7 +469,7 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
         ring_ahead_drift=bounded?(maxc-minc):255;
         ring_straight_ahead=(uint8_t)(bounded>=CAR_RING_AHEAD_MIN_ROWS&&ring_ahead_drift<=CAR_RING_AHEAD_STRAIGHT_PX);
     }
-    o->ring_cand=CAR_RING_ENABLE?0:ring_island_scan(im);   /* 环岛特征仅显示，暂不参与控制 */
+    o->ring_cand=ring_island_scan(im);   /* 环岛特征：始终计算（显示/记录用） */
     /* ---- 元素识别 ---- */
     ring_split_rows=split_rows;
     cross_count=(CAR_CROSS_ENABLE && wide_both>=CAR_CROSS_WIDE_ROWS && split_rows<6)?cross_count+1:0; /* 十字：白路横贯整幅的行数 */
@@ -501,8 +501,8 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
         int idx;
         ring_diag_at=now;
         idx=ring.side<0?0:(ring.side>0?1:(ring_diag_flip=!ring_diag_flip));
-        /* stage=9 表示“环岛特征命中”（仅显示/记录，不参与控制），便于跑完统计误报 */
-        run_log_ring(now,o->ring_cand?9u:(uint8_t)ring.stage,o->ring_cand?1u:ring.votes,ring_ev_open[idx],ring_ev_notch[idx],ring_ev_opp[idx],ring_ev_match[idx],(uint8_t)idx,ring_ev_far[idx],(uint8_t)clampi(ring_split_rows,0,255));
+        /* stage=环岛状态机阶段(0/1/2)；needed 列=环岛特征 ring_cand(0/1)；其余为边线统计 */
+        run_log_ring(now,(uint8_t)ring.stage,ring.votes,ring_ev_open[idx],ring_ev_notch[idx],ring_ev_opp[idx],(uint8_t)(o->ring_cand?1u:0u),(uint8_t)idx,ring_ev_far[idx],(uint8_t)clampi(ring_split_rows,0,255));
     }
 #endif
     o->valid=(uint8_t)(contrast>=CAR_MIN_CONTRAST && valid>=CAR_MIN_VALID_ROWS && weight_sum>0);
