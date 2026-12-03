@@ -166,7 +166,7 @@
 #define CAR_RING_BAND_WIDE          10      /* 白带跟踪使用的行窗口半宽（比前瞻窗口更宽，环内可用行少） */    /* 逐行白带宽度学习低通（0..1） */
 #define CAR_RING_CROSS_BLOCK_MS     600u
 #define CAR_RING_ENTRY_MOUTH_INDEX  2       /* 从第几个环岛口入环：赛道先经过出口，第 2 个口才是入口 */
-#define CAR_RING_MOUTH_MIN_COUNTS   300u   /* 第 1 个口到入口之间至少走过的编码器计数（防止同一口重复计数） */
+#define CAR_RING_MOUTH_MIN_COUNTS   30u   /* 第 1 个口到入口之间至少走过的编码器计数（防止同一口重复计数） */
 #define CAR_RING_MOUTH_RESET_COUNTS 150000u  /* 距离太远就清零口计数（下一圈重新数） */
     /* 十字通过期间及结束后这段时间禁止环岛触发，防止十字被环岛抢走 */
 #define CAR_RING_INSIDE_BIAS_MS     800u    /* 进环后继续向环内维持打角的时间，毫秒；防止打角时间一到就回正 */

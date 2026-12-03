@@ -51,7 +51,9 @@ static struct {
     uint8_t  mouth_events;              /* 已经过几个环岛口（先经过出口，第 2 个才是入口） */
     uint8_t  mouth_active;
     int8_t   mouth_last_side;
-    uint32_t mouth_first_dist, mouth_last_ms;   /* 黑岛/单侧丢线“最近看到”时间、出环结束时间 */
+    uint32_t mouth_first_dist, mouth_last_ms;
+    uint32_t lap_start_dist, lap_len;    /* 起终点斑马线距离 / 上一圈圈长（用于定位环岛入口窗口） */
+    uint8_t  lap_valid;   /* 黑岛/单侧丢线“最近看到”时间、出环结束时间 */
     int8_t   last_side;                          /* 最近一次判出的环岛侧 */
     float    exit_carry;                         /* 出环结束时的打角，用于平滑过渡 */
 } ring;
@@ -233,7 +235,15 @@ static void ring_update(const track_result_t *o,uint32_t now)
         return;
     }
     if(now<ring.cooldown_until)return;
-    if(o->zebra)return;
+    if(o->zebra){
+        /* 起终点斑马线：更新圈起点和圈长估计 */
+        if(ring.lap_valid){
+            uint32_t len=(uint32_t)(car_distance-ring.lap_start_dist);
+            if(len>20000u)ring.lap_len=ring.lap_len?((ring.lap_len*3u+len)/4u):len;
+        }
+        ring.lap_start_dist=car_distance;ring.lap_valid=1;
+        return;
+    }
     /* 组合判据（2026-12-03 调）：黑岛 + 单侧丢线不必同帧出现，用“最近看到”的记忆窗口。
      * 原因：岛要拍到才亮几帧、单侧丢线又在另一个时刻出现，要求同帧会让大多数环岛口进不去。 */
     if(o->ring_cand)ring.island_ms=now;
@@ -248,29 +258,18 @@ static void ring_update(const track_result_t *o,uint32_t now)
         /* 十字正在通过 / 刚通过：禁止触发环岛（十字出口的单侧丢线+黑岛误亮会假触发） */
         if(active==TRACK_CROSS){ring.cross_until=now+CAR_RING_CROSS_BLOCK_MS;ring.votes_med=0;return;}
         if(ring.cross_until&&(int32_t)(now-ring.cross_until)<0){ring.votes_med=0;return;}
-        /* ---- 环岛口计数：赛道上先经过的是出口，第二个口才是入口 ----
-         * 每出现一次“单侧丢线”（或丢线侧换边）记一个口；只有到达第 CAR_RING_ENTRY_MOUTH_INDEX 个口才允许触发。 */
-        if(side){   /* 单侧丢线计数环岛口（入口口岛可能拍不到，不能强制黑岛） */
-            uint8_t new_event=0;
-            if(!ring.mouth_active)new_event=1;
-            else if(ring.mouth_last_side!=(int8_t)side&&(uint32_t)(now-ring.mouth_last_ms)>200u)new_event=1;
-            if(new_event){
-                ring.mouth_active=1;
-                if(ring.mouth_events<255)ring.mouth_events++;
-                if(ring.mouth_events==1)ring.mouth_first_dist=car_distance;
-            }
-            ring.mouth_last_side=(int8_t)side;ring.mouth_last_ms=now;
-        }else if(ring.mouth_active&&(uint32_t)(now-ring.side_ms)>CAR_RING_SIDE_MEMORY_MS){
-            ring.mouth_active=0;
-        }
-        if(ring.mouth_events){
-            uint32_t d=(uint32_t)(car_distance-ring.mouth_first_dist);
-            if(d>CAR_RING_MOUTH_RESET_COUNTS){ring.mouth_events=0;ring.mouth_active=0;}
+        /* ---- 按“圈内距离”定位入口口（替代口计数）----
+         * 实测：环岛入口在每圈末段，约在下一个起终点斑马线前 24k 计数（≈一圈的 87%）；
+         * 先经过的出口口在约 72% 处，会被这个窗口自然排除。 */
+        if(!ring.lap_valid)return;
+        {
+            uint32_t ds=(uint32_t)(car_distance-ring.lap_start_dist);
+            uint32_t lo=ring.lap_len*82u/100u;
+            uint32_t hi=ring.lap_len+(ring.lap_len/8u);
+            if(ds<lo||ds>hi)return;
         }
         if(!have_island&&!have_side){ring.votes_med=0;return;}
         if(!have_island||!have_side)return;   /* 只有一半证据：保留记忆，不计数也不清零 */
-        if(ring.mouth_events<CAR_RING_ENTRY_MOUTH_INDEX)return;   /* 出口/更早的口：只计数不触发 */
-        if((uint32_t)(car_distance-ring.mouth_first_dist)<CAR_RING_MOUTH_MIN_COUNTS)return;
         if(ring.votes_med<255)ring.votes_med++;
         if(ring.votes_med>=CAR_RING_MEDIUM_CONFIRM_FRAMES){
             ring.side=ring.last_side?ring.last_side:(int8_t)side;
@@ -642,7 +641,7 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
                      (uint8_t)clampi(edge_rows_l,0,255),(uint8_t)clampi(edge_rows_r,0,255),
                      (uint8_t)(ring.side<0?1u:(ring.side>0?2u:0u)),
                      (uint8_t)(o->ring_cand?1u:0u),
-                     (uint8_t)clampi((int)ring.mouth_events,0,255));
+                     (uint8_t)clampi((int)((car_distance-ring.lap_start_dist)/1000u),0,255));
     }
 #endif
     o->valid=(uint8_t)(contrast>=CAR_MIN_CONTRAST && valid>=CAR_MIN_VALID_ROWS && weight_sum>0);
