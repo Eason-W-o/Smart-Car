@@ -261,13 +261,7 @@ static void ring_update(const track_result_t *o,uint32_t now)
         /* ---- 按“圈内距离”定位入口口（替代口计数）----
          * 实测：环岛入口在每圈末段，约在下一个起终点斑马线前 24k 计数（≈一圈的 87%）；
          * 先经过的出口口在约 72% 处，会被这个窗口自然排除。 */
-        if(!ring.lap_valid)return;
-        {
-            uint32_t ds=(uint32_t)(car_distance-ring.lap_start_dist);
-            uint32_t lo=ring.lap_len*(uint32_t)CAR_RING_LAP_LO_PCT/100u;
-            uint32_t hi=ring.lap_len*(uint32_t)CAR_RING_LAP_HI_PCT/100u;
-            if(ds<lo||ds>hi)return;
-        }
+        /* 纯图像触发：不依赖赛道位置（比赛路线随机） */
         if(!have_island&&!have_side){ring.votes_med=0;return;}
         if(!have_island||!have_side)return;   /* 只有一半证据：保留记忆，不计数也不清零 */
         if(ring.votes_med<255)ring.votes_med++;
