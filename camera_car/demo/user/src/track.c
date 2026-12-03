@@ -20,6 +20,7 @@ static uint8_t lost_frames;
 static uint8_t row_seen[CAR_IMAGE_H];
 static float cross_latch;   /* 十字里锁存的偏差（进入十字瞬间），用来直行通过 */
 static int ring_split_rows;   /* 本帧“白路被岛切成两段”的行数（诊断用） */
+static int frame_wide_both, frame_split_rows;   /* 本帧十字几何（供环岛触发仲裁） */
 static int ring_left_lost, ring_right_lost;          /* 检测带内左右边线“丢线”行数 */
 static int ring_ahead_rows, ring_ahead_drift;        /* 前方直行带内有效行数 / 中线漂移 */
 static uint8_t ring_straight_ahead;                  /* 1=正前方有直行路段 */
@@ -264,6 +265,8 @@ static void ring_update(const track_result_t *o,uint32_t now)
         /* 纯图像触发：不依赖赛道位置（比赛路线随机） */
         if(!have_island&&!have_side){ring.votes_med=0;return;}
         if(!have_island||!have_side)return;   /* 只有一半证据：保留记忆，不计数也不清零 */
+        /* 十字几何：白路横贯整幅、但几乎不被岛切开 → 这是十字不是环岛口，不触发 */
+        if(frame_wide_both>=CAR_CROSS_WIDE_ROWS&&frame_split_rows<CAR_RING_SPLIT_MIN_ROWS)return;
         if(ring.votes_med<255)ring.votes_med++;
         if(ring.votes_med>=CAR_RING_MEDIUM_CONFIRM_FRAMES){
             ring.side=ring.last_side?ring.last_side:(int8_t)side;
@@ -588,6 +591,7 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
     o->ring_cand=ring_island_scan(im);
     /* ---- 元素识别 ---- */
     ring_split_rows=split_rows;
+    frame_wide_both=wide_both;frame_split_rows=split_rows;
     /* 环岛口仲裁：黑岛 + 单侧丢线 = 环岛口候选。此时禁止十字判据计数，
      * 否则十字会先按“锁存直行”抢走环岛口（166~169 次数据里环岛口 element=1 已证实）。 */
     {
