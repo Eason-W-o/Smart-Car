@@ -21,6 +21,10 @@ static uint8_t row_seen[CAR_IMAGE_H];
 static float cross_latch;   /* 十字里锁存的偏差（进入十字瞬间），用来直行通过 */
 static int ring_split_rows;   /* 本帧“白路被岛切成两段”的行数（诊断用） */
 static int frame_wide_both, frame_split_rows;   /* 本帧十字几何（供环岛触发仲裁） */
+static float img_white,img_mid_black,img_front_black,img_far_black,img_top_white;
+static float img_far_width,img_near_width;
+static uint8_t ring_entry_ok;      /* 本帧满足“环岛入口口”图像模板 */
+static uint8_t ring_entry_votes;   /* 连续满足帧数 */
 static int ring_left_lost, ring_right_lost;          /* 检测带内左右边线“丢线”行数 */
 static int ring_ahead_rows, ring_ahead_drift;        /* 前方直行带内有效行数 / 中线漂移 */
 static uint8_t ring_straight_ahead;                  /* 1=正前方有直行路段 */
@@ -262,13 +266,15 @@ static void ring_update(const track_result_t *o,uint32_t now)
         /* ---- 按“圈内距离”定位入口口（替代口计数）----
          * 实测：环岛入口在每圈末段，约在下一个起终点斑马线前 24k 计数（≈一圈的 87%）；
          * 先经过的出口口在约 72% 处，会被这个窗口自然排除。 */
-        /* 纯图像触发：不依赖赛道位置（比赛路线随机） */
-        if(!have_island&&!have_side){ring.votes_med=0;return;}
-        if(!have_island||!have_side)return;   /* 只有一半证据：保留记忆，不计数也不清零 */
         /* 十字几何：白路横贯整幅、但几乎不被岛切开 → 这是十字不是环岛口，不触发 */
         if(frame_wide_both>=CAR_CROSS_WIDE_ROWS&&frame_split_rows<CAR_RING_SPLIT_MIN_ROWS)return;
-        if(ring.votes_med<255)ring.votes_med++;
-        if(ring.votes_med>=CAR_RING_MEDIUM_CONFIRM_FRAMES){
+        /* 纯图像入口口模板（连续 2 帧）；出口型几何直接排除 */
+        if(img_top_white<=0.12f||img_far_black>=0.70f){ring_entry_votes=0;ring.votes_med=0;return;}
+        if(img_far_width>CAR_RING_ENTRY_FAR_W_MAX){ring_entry_votes=0;ring.votes_med=0;return;}
+        if(ring_entry_ok){if(ring_entry_votes<250)ring_entry_votes++;}else ring_entry_votes=0;
+        if(ring_entry_votes>=2){
+            if(!side)side=ring.last_side;
+            if(!side)side=(ring.side?ring.side:-1);   /* 仍无方向：按左环先试（可被下一次修正） */
             ring.side=ring.last_side?ring.last_side:(int8_t)side;
             ring.stage=RING_STAGE_ENTER;ring.stage_ms=now;
             ring.dist0=car_distance;ring.exit_dist0=car_distance;
@@ -588,6 +594,49 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
     }
     /* 黑岛特征：环岛中心“被白路包围的黑色岛”。现在它是环岛触发的主证据
      * （原来只在 CAR_RING_ENABLE=0 时用来显示/记录；现在常开，和控制共用）。 */
+    /* ---- 环岛入口口图像特征（来自 work/环岛入口口图像特征.md）----
+     * 数据：入口标准型 顶白>=0.22 & 远黑<=0.55 & 中黑<=0.15 & 白>=0.60；
+     *       入口转弯型 前黑>=0.90 & 中黑>=0.80 & 白<=0.40 & 顶白>=0.20；
+     *       出口型 顶白<=0.12 或 远黑>=0.70。 */
+    {
+        int yy,xx,n,blk;
+        n=blk=0;
+        for(yy=0;yy<CAR_IMAGE_H;yy+=2)for(xx=0;xx<CAR_IMAGE_W;xx+=2){n++;if(im[yy*CAR_IMAGE_W+xx]<=128)blk++;}
+        img_white=n?1.0f-(float)blk/(float)n:0.0f;
+        n=blk=0;
+        for(yy=52;yy<=89;yy+=2)for(xx=0;xx<CAR_IMAGE_W;xx+=2){n++;if(im[yy*CAR_IMAGE_W+xx]<=128)blk++;}
+        img_mid_black=n?(float)blk/(float)n:1.0f;
+        n=blk=0;
+        for(yy=25;yy<=69;yy+=2)for(xx=70;xx<=117;xx+=2){n++;if(im[yy*CAR_IMAGE_W+xx]<=128)blk++;}
+        img_front_black=n?(float)blk/(float)n:1.0f;
+        n=blk=0;
+        for(yy=15;yy<=51;yy+=2)for(xx=0;xx<CAR_IMAGE_W;xx+=2){n++;if(im[yy*CAR_IMAGE_W+xx]<=128)blk++;}
+        img_far_black=n?(float)blk/(float)n:1.0f;
+        n=blk=0;
+        for(yy=0;yy<=11;yy+=2)for(xx=20;xx<=167;xx+=2){n++;if(im[yy*CAR_IMAGE_W+xx]>128)blk++;}
+        img_top_white=n?(float)blk/(float)n:0.0f;
+        {   /* 远/近白带宽度均值：用该行最长白段 */
+            int y2;float sw=0.0f;int cnt=0;
+            for(y2=20;y2<=51;y2+=3){
+                int best=0,run=0;
+                for(xx=0;xx<CAR_IMAGE_W;xx++){if(im[y2*CAR_IMAGE_W+xx]>128)run++;else{if(run>best)best=run;run=0;}}
+                if(run>best)best=run;
+                if(best>10){sw+=(float)best;cnt++;}
+            }
+            img_far_width=cnt?sw/(float)cnt:0.0f;
+            sw=0.0f;cnt=0;
+            for(y2=90;y2<=118;y2+=3){
+                int best=0,run=0;
+                for(xx=0;xx<CAR_IMAGE_W;xx++){if(im[y2*CAR_IMAGE_W+xx]>128)run++;else{if(run>best)best=run;run=0;}}
+                if(run>best)best=run;
+                if(best>10){sw+=(float)best;cnt++;}
+            }
+            img_near_width=cnt?sw/(float)cnt:0.0f;
+        }
+        ring_entry_ok=(uint8_t)(
+            ((img_top_white>=0.22f&&img_far_black<=0.55f&&img_mid_black<=0.15f&&img_white>=0.60f)||
+             (img_front_black>=0.90f&&img_mid_black>=0.80f&&img_white<=0.40f&&img_top_white>=0.20f))?1u:0u);
+    }
     o->ring_cand=ring_island_scan(im);
     /* ---- 元素识别 ---- */
     ring_split_rows=split_rows;
