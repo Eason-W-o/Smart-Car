@@ -100,6 +100,7 @@
 #define CAR_CROSS_MIN_ROWS          6       /* 十字退出阈值：横贯行数低于此值且能正常巡线就退出 */
 #define CAR_CROSS_ENABLE            1       /* 十字识别：1=启用（用户反馈十字已能正常通过） */
 #define CAR_CROSS_MAX_MS            550     /* 十字状态最长保持时间，毫秒；太长会卡直、错过十字后的弯 */
+#define CAR_RING_REPAIR_ALGO        0     /* 补线算法选择：0=现有ring_guide（默认） 1=新算法 */
 #define CAR_RING_ENABLE             1       /* 环岛识别：1=启用（黑岛+单侧丢线组合触发，见 track.c ring_update）；0=只显示/记录不控制 */
 #define CAR_RING_CONFIRM_FRAMES     3       /* 强判据（开口≥STRONG_OPEN 且 对侧贴合≥STRONG_MATCH）连续帧数 */
 #define CAR_RING_MEDIUM_CONFIRM_FRAMES 2    /* 触发确认帧数：黑岛+单侧丢线同时成立连续 2 帧即触发（约 40ms）；误触发就改回 4 */
@@ -150,16 +151,77 @@
 #define CAR_RING_ENTER_MAX_MS       900u    /* ENTER 阶段最长等待时间（等岛边线出现），超时强制进 INSIDE */
 #define CAR_RING_ENTER_READY_FRAMES  2      /* ENTER 阶段连续看到岛边线这么多帧 → 进 INSIDE 开始按岛边线拐进环 */
 #define CAR_RING_PEAK_FALL_PX       3.0f    /* 信边线从峰值回落超过该值 → 认为已过环岛口，开始补线走中线（3px 更容易满足） */
-#define CAR_RING_ENTER_BIAS_PX      45.0f   /* ENTER 阶段朝环岛的固定打角（等效误差 px，方向=ring.side）；45×2.95≈133us。环岛口靠补线算方向会反/直行，必须靠它主动拐进去 */
+#define CAR_RING_ENTER_BIAS_PX      45.0f
+
+/* ---- P0-b 入环（按材料：报告4.3 + 专利三角形/角点 + 4.4.3 + 5.3.2 的 60°）---- */
+#define CAR_RING_COUNTS_360         27000u  /* 编码器计数/360°：v3 实测 24000~30000，取中值 */
+#define CAR_RING_ENTER_ANGLE_DEG    60u     /* 入环补线结束角度（材料 5.3.2：>60° 入环补线结束） */
+#define CAR_RING_ENTER_DELAY_COUNTS 600u    /* 开口结束后再向前走的 counts（报告4.3“先向前走”） */
+#define CAR_RING_ENTER_ESC_STEP     0.35f   /* 进不去逐级加大打角（材料 4.4.3） */
+#define CAR_RING_ENTER_ESC_MAX      1.8f    /* 打角放大上限 */
+   /* ENTER 阶段朝环岛的固定打角（等效误差 px，方向=ring.side）；45×2.95≈133us。环岛口靠补线算方向会反/直行，必须靠它主动拐进去 */
 #define CAR_RING_MIN_SPEED_SUM      40      /* 触发环岛要求左右轮速度之和下限（计数/10ms）；静止摆放时画面同样满足判据，必须用运动门控 */
-#define CAR_RING_INSIDE_COUNTS      24000u  /* 触发→出环口的编码器计数：v3 实测整段环岛 24000~30000 计数，取 24000 进 EXIT */
+#define CAR_RING_INSIDE_COUNTS      15000u  /* 触发→200°（5.3.2：>200° 开始识别出环） */  /* 触发→出环口的编码器计数：v3 实测整段环岛 24000~30000 计数，取 24000 进 EXIT */
 #define CAR_RING_INSIDE_MAX_MS      4000u   /* INSIDE 安全超时（计数走满前防卡死） */
-#define CAR_RING_EXIT_COUNTS        21000u  /* EXIT 里程：环内速度约 100 计数/10ms → 21000≈2100ms（和 EXIT_MS 对齐） */   /* EXIT 阶段继续走这么多计数把出环弧线走完 */
+#define CAR_RING_EXIT_COUNTS        11625u  /* 200°→355°：355° 出环完成（5.3.2） */  /* EXIT 里程：环内速度约 100 计数/10ms → 21000≈2100ms（和 EXIT_MS 对齐） */   /* EXIT 阶段继续走这么多计数把出环弧线走完 */
 #define CAR_RING_EXIT_BIAS_PX       20.0f   /* EXIT 阶段朝环侧的偏置（等效误差 px） */
-#define CAR_RING_EXIT_MS            2100u   /* 出环阶段时长，按时间算约 2100ms */   /* EXIT 安全超时 */
+#define CAR_RING_EXIT_MS            1300u   /* 出环阶段时长，按时间算约 2100ms */   /* EXIT 安全超时 */
 #define CAR_RING_INSIDE_BIAS_MS     800u    /* 进环后继续向环内维持打角的时间，毫秒；防止打角时间一到就回正 */
 #define CAR_RING_INSIDE_BIAS_PX     24.0f   /* 环内继续向环侧的附加偏差，像素 */
 #define CAR_RING_GUIDE_MIN_WEIGHT   8       /* （旧）环内重建中线权重下限 */
+
+/* ---- P0-a 入环观测（2026-12-04）：只计算/记录，不参与任何控制判断 ---- */
+#define CAR_RING_MOUTH_LOG_ONLY     0       /* 1=P0-a 只观测（算口特征/岛面积写日志）；0=关闭观测 */
+#define CAR_RING_MOUTH_VHOLE_COLS   45      /* 口模板 A：白-黑-白列数下限（实测真口 45+） */
+#define CAR_RING_MOUTH_TOPS_MIN     22      /* 口模板 A：顶端白带占比下限（%） */
+#define CAR_RING_MOUTH_TOPS_B_MIN   20      /* 口模板 B：顶端白带占比下限（%） */
+#define CAR_RING_MOUTH_TOPSBLACK    8       /* 顶白带与主路之间黑隔断（px，仅诊断） */
+#define CAR_RING_ISLAND_HIST        8       /* 岛面积历史帧数（50Hz 下 8 帧=160ms） */
+#define CAR_RING_ISLAND_GROW_FRAMES 6       /* 与多少帧前比较面积增长（6 帧≈120ms） */
+#define CAR_RING_ISLAND_GROW_PCT    20      /* 面积增长百分比阈值（%） */
+#define CAR_RING_IMU_SELFCHECK      0       /* 上电只读自检 ICM20602（只显示+写日志，不参与控制） */
+
+/* ---- P0-a2 入环几何观测（2026-12-04）：只记录，不参与任何控制判断 ---- */
+#define CAR_RING_MOUTH_LOG_ONLY     0       /* P0-a2 关闭 P0-a 的 vhole/口模板观测（节省 CPU） */
+#define CAR_RING_GEOM_LOG_ONLY      1
+#define CAR_RING_GEOM_CORNER_JUMP   6.0f    /* 拐点：相邻行边线跳变 px/行 */
+#define CAR_RING_GEOM_CORNER_TOP    40
+#define CAR_RING_GEOM_CORNER_BOT    100
+#define CAR_RING_GEOM_FAR_TOP       35      /* 分叉：远段拟合窗口 */
+#define CAR_RING_GEOM_FAR_BOT       60
+#define CAR_RING_GEOM_NEAR_TOP      70      /* 分叉：近段拟合窗口 */
+#define CAR_RING_GEOM_NEAR_BOT      95
+#define CAR_RING_GEOM_FORK_ANGLE_DEG 10.0f  /* 分叉：两段边线夹角下限（度） */
+#define CAR_RING_GEOM_APEX_TOP      55      /* 分叉：顶点必须在图像上部（y<=55） */
+#define CAR_RING_GEOM_OPP_SLOPE_MAX 0.25f   /* 对侧直道：斜率上限 */
+#define CAR_RING_GEOM_OPP_MIN_ROWS  12      /* 对侧直道：可见行数下限 */
+#define CAR_RING_GEOM_STRAIGHT_HIST 15      /* 直道记忆帧数（50Hz 下 15 帧=300ms） */
+#define CAR_RING_GEOM_CONFIRM_FRAMES 15     /* 角点确认窗口（50Hz 下 15 帧=300ms） */
+#define CAR_RING_VOTE_WINDOW        15      /* 触发确认窗口（50Hz 下 15 帧=300ms）内满足 >=2 帧 */
+#define CAR_RING_VOTE_MIN           2
+#define CAR_RING_GEOM_SIDE_HIST     8       /* 侧向多数票（50Hz 下 8 帧=160ms） */
+#define CAR_RING_GEOM_FORK_WINDOW  25
+
+/* ================= Ring V2（交接书阶段0，默认全部关闭） ================= */
+#define CAR_RING_V2_ENABLE           0   /* 1=启用 V2 状态机（阶段5才打开）；0=旧逻辑 */
+#define CAR_RING_DETECT_MODE         1   /* 0=旧投票 1=事件 2=事件+黑岛校验 */
+#define CAR_RING_PHASE_SOURCE        0   /* 0=编码器 1=IMU yaw */
+#define CAR_RING_EVENT_LOST_ROWS     10  /* 事件1：单侧丢线行数 */
+#define CAR_RING_EVENT_REAPPEAR_ROWS 8   /* 事件2：该侧重现（最长有效行） */
+#define CAR_RING_EVENT_LOST2_ROWS    8   /* 事件3：该侧再次丢线行数 */
+#define CAR_RING_EVENT_WINDOW_FRAMES 20  /* 事件窗口（50Hz 下 400ms） */
+#define CAR_RING_YAW_ENTER_DEG       60.0f
+#define CAR_RING_YAW_EXIT_CHECK_DEG  200.0f
+#define CAR_RING_YAW_EXIT_FORCE_DEG  250.0f
+#define CAR_RING_YAW_DONE_DEG        355.0f
+#define CAR_RING_REPAIR_WINDOW_ROWS  25
+#define CAR_RING_REPAIR_MIN_POINTS   4
+#define CAR_RING_REPAIR_MAX_SLOPE    1.5f
+#define CAR_RING_AVG_ERR_DEG0        100.0f
+#define CAR_RING_AVG_ERR_DEG1        225.0f
+#define CAR_RING_SPEED_INSIDE        0.80f
+#define CAR_IMU_YAW_SIGN             1
+      /* 三角形/分叉窗口（50Hz 下 25 帧=500ms） */
 #define CAR_OBSTACLE_ENABLE         0       /* 障碍/断路分支识别：1=启用，0=关闭（本阶段关闭） */
 #define CAR_OBSTACLE_SIDE           0       /* 绕行方向：0=自动选较宽白色分支；-1=左；+1=右 */
 #define CAR_OBSTACLE_HOLD_MS        650     /* 障碍绕行状态最短保持时间，毫秒 */
@@ -221,5 +283,5 @@
 #define CAR_BUZZER_ENABLE           1
 #define CAR_BUZZER_PIN              B11
 #define CAR_BUZZER_ACTIVE_HIGH      1       /* 1=高电平响；反了改 0 */
-#define CAR_BUZZER_ON_MS            80
+#define CAR_BUZZER_ON_MS            80      /* 只看到黑岛：短响 80ms */
 #define CAR_BUZZER_OFF_MS           80

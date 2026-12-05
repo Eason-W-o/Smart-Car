@@ -2,6 +2,7 @@
  * Image-only element heuristics; validate against real camera frames on the course.
  */
 #include "track.h"
+#include "ring_repair.h"
 #include "car_control.h"
 #include "run_log.h"
 #include <string.h>
@@ -27,6 +28,28 @@ static int   edge_rows_l,edge_rows_r;               /* 检测带内左右边线�
 static float edge_hist_l[CAR_RING_EDGE_HIST],edge_hist_r[CAR_RING_EDGE_HIST];
 static uint8_t edge_hist_i,edge_hist_n;             /* 环形历史，用于判断“另一侧是否稳定” */
 
+/* ---- P0-a 入环观测（2026-12-04）：只计算/记录，不参与任何控制判断 ---- */
+static uint16_t ring_isl_area;                       /* 闭合岛面积（94x60 下采样像素） */
+static uint8_t  ring_isl_cx,ring_isl_cy,ring_isl_growing;
+static uint16_t ring_isl_hist[CAR_RING_ISLAND_HIST]; /* 岛面积历史（[0]=最新） */
+#if CAR_RING_MOUTH_LOG_ONLY
+static uint8_t  ring_mouth_vhole,ring_mouth_tops,ring_mouth_topsep;
+static uint8_t  ring_mouth_ok,ring_mouth_flags;
+#endif
+
+/* ---- P0-a2 入环几何观测（只记录，不参与控制）---- */
+static int8_t   geo_side,geo_side_major;
+static uint8_t  geo_flags,geo_ll,geo_rr,geo_notch,geo_corner,geo_corner_row4;
+static uint8_t  geo_corner_recent,geo_fork_recent,geo_corner2_recent;
+static uint8_t  ring_vote_hist[CAR_RING_VOTE_WINDOW],ring_vote_n;
+static int8_t   geo_side_hist[CAR_RING_GEOM_SIDE_HIST];
+static uint8_t  geo_side_i,geo_corner_hist[CAR_RING_GEOM_CONFIRM_FRAMES],geo_corner_i;
+static uint8_t  geo_fork_hist[CAR_RING_GEOM_FORK_WINDOW],geo_fork_i;
+static uint8_t  geo_opp_ok,geo_opp_rows,geo_straight_recent,geo_straight_hist[CAR_RING_GEOM_STRAIGHT_HIST];
+static uint8_t  geo_straight_i;
+static float    geo_fork_angle,geo_slope_up,geo_slope_dn,geo_opp_slope;
+static int      geo_apex;
+
 /* ---- 环岛（左右对称）---- */
 #define RING_STAGE_IDLE     0
 #define RING_STAGE_ENTER    1
@@ -35,17 +58,11 @@ static uint8_t edge_hist_i,edge_hist_n;             /* 环形历史，用于判�
 static struct {
     int8_t  side;                       /* 0=无, -1=左环, +1=右环 */
     int8_t  stage;                      /* RING_STAGE_* */
-    uint8_t votes, votes_strong, votes_med;
-    uint8_t have_ref;
-    uint8_t peak_valid;
-    uint8_t enter_ready;              /* ENTER 阶段连续看到“岛边线”的帧数 */
-    uint8_t inside_lost, exit_ready;  /* INSIDE 里岛边线消失计数 / EXIT 里两侧恢复计数 */
+    uint8_t votes, votes_med;
+    uint8_t entered, enter_free;      /* 已开始拐入 / 开口已结束 */
     float carry;                      /* 出环时锁存的环内打角（环曲率），补线失败时用 */
-    uint32_t dist0, exit_dist0;       /* 触发时的 car_distance / 进 EXIT 时的 car_distance（按距离分阶段） */
-    int8_t trust_side;                /* 补线时信哪条边：-1=信左线补右线，+1=信右线补左线 */
-    float peak;                       /* ENTER 阶段信边线（左环=左线）弧度的峰值 */
-    uint8_t ref_left[CAR_IMAGE_H], ref_right[CAR_IMAGE_H]; /* 0=该行无基准 */
-    uint32_t stage_ms, ref_ms, cooldown_until;
+    uint32_t dist0, exit_dist0, enter_free_dist; /* 触发/EXIT/开口结束时的 car_distance */
+    uint32_t stage_ms, cooldown_until;
 } ring;
 
 static float clampf(float x,float lo,float hi) { return x<lo?lo:(x>hi?hi:x); }
@@ -63,6 +80,7 @@ void track_reset(void)
     obstacle_side=0;
     memset(row_seen,0,sizeof(row_seen));
     memset(&ring,0,sizeof(ring));
+    ring_repair_reset();
     edge_hist_n=0;edge_hist_i=0;edge_avg_l=edge_avg_r=0.0f;edge_rows_l=edge_rows_r=0;
 }
 
@@ -121,79 +139,18 @@ static int zebra_rows(const uint8_t *im)
     return hits>=3;
 }
 
-/* 记录"直道基准"左右边线：远近中线接近且居中时，把每行有界边线存下来。
- * 环岛口检测靠"一侧边线相对该基准外扩/内缩"来区分普通弯道。 */
-static void ring_save_ref(const track_result_t *o,uint32_t now)
-{
-    int y,far_n=0,near_n=0,bounded=0;
-    float far=0,near=0;
-    for(y=CAR_SCAN_TOP;y<=CAR_SCAN_BOTTOM;y++){
-        int l=o->left[y],r=o->right[y],w;
-        if(!row_seen[y]||l<=1||r>=CAR_IMAGE_W-2)continue;
-        w=r-l+1;
-        if(w<(int)(road_width[y]*0.6f)||w>(int)(road_width[y]*1.5f))continue;
-        bounded++;
-        if(y<CAR_LOOKAHEAD_ROW-6){far+=(l+r)*0.5f;far_n++;}
-        else if(y>CAR_LOOKAHEAD_ROW+6){near+=(l+r)*0.5f;near_n++;}
-    }
-    if(bounded<CAR_RING_REF_MIN_ROWS||far_n<3||near_n<3)return;
-    far/=far_n;near/=near_n;
-    if(fabsf(far-near)>CAR_RING_STRAIGHT_DRIFT_PX)return;
-    if(fabsf(near-CAR_IMAGE_W*0.5f)>CAR_RING_STRAIGHT_OFFSET_PX)return;
-    for(y=CAR_SCAN_TOP;y<=CAR_SCAN_BOTTOM;y++){
-        int l=o->left[y],r=o->right[y],w;
-        ring.ref_left[y]=ring.ref_right[y]=0;
-        if(!row_seen[y]||l<=1||r>=CAR_IMAGE_W-2)continue;
-        w=r-l+1;
-        if(w<(int)(road_width[y]*0.6f)||w>(int)(road_width[y]*1.5f))continue;
-        ring.ref_left[y]=(uint8_t)l;ring.ref_right[y]=(uint8_t)r;
-    }
-    ring.have_ref=1;ring.ref_ms=now;
-}
-
 /* 单侧环岛口判据（左右对称）：一侧边线相对直道基准"开口"，同时对侧（外边界）仍贴合基准。
  * 这里不再要求"岛/缺口"同帧可见——实测环岛口先出现开口、岛边线往往晚几帧才进画面，
  * 旧版本的缺口要求会让投票永远到不了确认帧数（022~024 次就是因此一次都没触发）。 */
-static uint8_t ring_ev_open[2], ring_ev_notch[2], ring_ev_opp[2], ring_ev_match[2], ring_ev_far[2], ring_ev_near[2];
 #if CAR_RUN_LOG_ENABLE
 static uint32_t ring_diag_at;
-static uint8_t ring_diag_flip;
 #endif
-/* 环岛检测（按逐飞官方思路）：
- * 直线时左右边线都可见；接近环岛口时“一侧突然丢线，而另一侧位置几乎不变”。
- * 普通弯道一侧丢线时，另一侧会随车身转动明显移动，用“另一侧在最近若干帧内是否稳定”区分。 */
-static int ring_evidence(void)
-{
-    int i;
-    float l_old=0.0f,r_old=0.0f;
-    if(edge_hist_n<CAR_RING_EDGE_HIST)return 0;
-    for(i=0;i<CAR_RING_EDGE_HIST;i++){l_old+=edge_hist_l[i];r_old+=edge_hist_r[i];}
-    l_old/=(float)CAR_RING_EDGE_HIST;r_old/=(float)CAR_RING_EDGE_HIST;
-    /* 左丢右稳 -> 左环；右丢左稳 -> 右环 */
-    if(edge_rows_l<=CAR_RING_EDGE_LOST_ROWS&&edge_rows_r>=CAR_RING_EDGE_MIN_ROWS&&
-       fabsf(edge_avg_r-r_old)<=CAR_RING_EDGE_STABLE_PX)return -1;
-    if(edge_rows_r<=CAR_RING_EDGE_LOST_ROWS&&edge_rows_l>=CAR_RING_EDGE_MIN_ROWS&&
-       fabsf(edge_avg_l-l_old)<=CAR_RING_EDGE_STABLE_PX)return 1;
-    return 0;
-}
-
 static void ring_edge_push(void)
 {
     edge_hist_l[edge_hist_i]=edge_rows_l>0?edge_avg_l:0.0f;
     edge_hist_r[edge_hist_i]=edge_rows_r>0?edge_avg_r:0.0f;
     edge_hist_i=(uint8_t)((edge_hist_i+1u)%CAR_RING_EDGE_HIST);
     if(edge_hist_n<CAR_RING_EDGE_HIST)edge_hist_n++;
-}
-
-/* 由“单侧丢线”判环岛侧：左丢/右在 = 左环(-1)，右丢/左在 = 右环(+1)。
- * 这是“到没到环岛口”的判据；是不是环岛由 ring_island_scan 的黑岛证据保证。 */
-static int ring_open_side(void)
-{
-    int l=ring_left_lost>=CAR_RING_LOST_MIN_ROWS&&ring_right_lost<CAR_RING_OTHER_LOST_MAX_ROWS;
-    int r=ring_right_lost>=CAR_RING_LOST_MIN_ROWS&&ring_left_lost<CAR_RING_OTHER_LOST_MAX_ROWS;
-    if(l&&!r)return -1;
-    if(r&&!l)return 1;
-    return 0;
 }
 
 static void ring_update(const track_result_t *o,uint32_t now)
@@ -219,7 +176,7 @@ static void ring_update(const track_result_t *o,uint32_t now)
              * 不再像 v4 那样一看到岛边线消失就提前退出（那会在环中间就把车拉直）。 */
             ring.stage=RING_STAGE_EXIT;ring.stage_ms=now;
             ring.exit_dist0=car_distance;
-            ring.carry=previous_error;ring.exit_ready=0;
+            ring.carry=previous_error;
         }
         return;
     }
@@ -228,87 +185,34 @@ static void ring_update(const track_result_t *o,uint32_t now)
     /* 组合判据（新）：黑岛特征 + 单侧丢线，连续 CAR_RING_MEDIUM_CONFIRM_FRAMES 帧。
      * - 黑岛只在真环岛中心出现，普通弯道/十字没有 → 压掉边线判据 20~50% 的误触发；
      * - 单侧丢线给出“已经到环岛口”和“哪一侧是环”，边线稳定判据只作为补充。 */
-    if(!o->ring_cand){ring.votes_med=0;return;}
-    side=ring_open_side();
-    if(!side)side=ring_evidence();
-    if(!side){ring.votes_med=0;return;}
-    if(ring.votes_med<255)ring.votes_med++;
-    if(ring.votes_med>=CAR_RING_MEDIUM_CONFIRM_FRAMES){
+    /* ---- 入环判据（按材料）----
+     * F0 直道：报告 4.3“环岛在直道上” → 最近 3 帧内直道成立
+     * F1 单侧丢线：报告 4.3
+     * F2 口确认：丢线侧出现环岛 + 角点/三角形（专利“正/倒三角形+拐点”、4.4.3“初始角点”）
+     * 侧向取环岛/角点所在几何侧（专利模板），不用丢线行数定左右。 */
+    /* 5 帧窗口投票（材料 flags 序列：不要求连续帧） */
+    #define RING_VOTE_PUSH(v) do{ring_vote_hist[ring_vote_n%CAR_RING_VOTE_WINDOW]=(v);ring_vote_n++;}while(0)
+    if(!o->ring_cand){RING_VOTE_PUSH(0);ring.votes_med=0;return;}
+    if(!geo_straight_recent){RING_VOTE_PUSH(0);ring.votes_med=0;return;}
+    /* 材料 4.3：环岛出现在哪侧，环岛就在哪侧（黑环侧=开口侧）；用岛/角点几何侧定侧 */
+    if(geo_side_major==0){RING_VOTE_PUSH(0);ring.votes_med=0;return;}
+    side=(int)geo_side_major;
+    if(geo_notch<CAR_RING_LOST_MIN_ROWS){RING_VOTE_PUSH(0);ring.votes_med=0;return;}   /* 该侧开口 */
+    /* 4.4.3 角点序列（>=2 次）+ 专利三角形（窗口内出现过） */
+    if(!geo_corner2_recent){RING_VOTE_PUSH(0);ring.votes_med=0;return;}
+    if(!geo_fork_recent){RING_VOTE_PUSH(0);ring.votes_med=0;return;}
+    RING_VOTE_PUSH(1);
+    {
+        int vc=0,k3;
+        for(k3=0;k3<CAR_RING_VOTE_WINDOW;k3++)vc+=ring_vote_hist[k3]?1:0;
+        ring.votes_med=(uint8_t)vc;
+    }
+    if(ring.votes_med>=CAR_RING_VOTE_MIN){
         ring.side=(int8_t)side;ring.stage=RING_STAGE_ENTER;ring.stage_ms=now;
         ring.dist0=car_distance;ring.exit_dist0=car_distance;
-        ring.votes_med=0;ring.peak_valid=0;ring.peak=0;ring.enter_ready=0;ring.trust_side=(int8_t)side;
+        ring.votes_med=0;ring.entered=0;ring.enter_free=0;ring_vote_n=0;{int k4;for(k4=0;k4<CAR_RING_VOTE_WINDOW;k4++)ring_vote_hist[k4]=0;}
     }
 }
-
-/* 选择补线的“可信边”：比较前瞻窗口内左右边线的可见行数与逐行跳变，
- * 更连续（跳变小、行数多）的一侧作为可信边，另一侧按路宽补出来。 */
-static void ring_pick_trust(const track_result_t *o)
-{
-    int y,lvis=0,rvis=0,lprev=-1,rprev=-1;
-    float ljump=0,rjump=0;
-    for(y=CAR_LOOKAHEAD_ROW-CAR_LOOKAHEAD_HALF_WINDOW;
-        y<=CAR_LOOKAHEAD_ROW+CAR_LOOKAHEAD_HALF_WINDOW;y++){
-        if(!row_seen[y])continue;
-        if(o->left[y]>1){
-            lvis++;
-            if(lprev>=0)ljump+=(float)abs((int)o->left[y]-lprev);
-            lprev=o->left[y];
-        }else lprev=-1;
-        if(o->right[y]<CAR_IMAGE_W-2){
-            rvis++;
-            if(rprev>=0)rjump+=(float)abs((int)o->right[y]-rprev);
-            rprev=o->right[y];
-        }else rprev=-1;
-    }
-    if(lvis<3)ring.trust_side=1;
-    else if(rvis<3)ring.trust_side=-1;
-    else if(ljump+2.0f<rjump)ring.trust_side=-1;   /* 左线更平滑 */
-    else if(rjump+2.0f<ljump)ring.trust_side=1;    /* 右线更平滑 */
-    else ring.trust_side=ring.side;                 /* 差不多时按入环方向：左环信左、右环信右 */
-}
-
-static int ring_guide(track_result_t *o,float *err)
-{
-    int y,wsum=0,rows=0;
-    float sum=0;
-    for(y=CAR_LOOKAHEAD_ROW-CAR_LOOKAHEAD_HALF_WINDOW;
-        y<=CAR_LOOKAHEAD_ROW+CAR_LOOKAHEAD_HALF_WINDOW;y++){
-        int wt,l=0,r=0,have_l,have_r;
-        float w,center;
-        if(!row_seen[y])continue;
-        /* 逐行“直道实测路宽”（近大远小由这张逐行表体现：第 32 行≈88px，114 行≈176px），
-         * 有直道基准就用基准实测值，没有基准用路宽模型。 */
-        if(ring.ref_left[y]&&ring.ref_right[y])
-            w=(float)(ring.ref_right[y]-ring.ref_left[y]+1);
-        else
-            w=road_width[y];
-        have_l=(o->left[y]>1);
-        have_r=(o->right[y]<CAR_IMAGE_W-2);
-        if(!have_l&&!have_r)continue;
-        l=have_l?o->left[y]:clampi((int)(o->right[y]-w),0,CAR_IMAGE_W-1);
-        r=have_r?o->right[y]:clampi((int)(o->left[y]+w),0,CAR_IMAGE_W-1);
-        /* 旧工程做法：两条边都在时直接取中点（不受宽度模型/畸变影响）；
-         * 只有一条边时，用“可信边 ± 半路宽”再把结果夹回可见的 [l,r] 之间，避免补线跑到画面外。 */
-        if(have_l&&have_r){
-            center=((float)l+(float)r)*0.5f;
-        }else if(ring.trust_side<0){
-            center=clampf((float)l+w*0.5f,(float)l,(float)r);
-        }else{
-            center=clampf((float)r-w*0.5f,(float)l,(float)r);
-        }
-        l=clampi(l,0,CAR_IMAGE_W-1);r=clampi(r,0,CAR_IMAGE_W-1);
-        center=clampf(center,0.0f,(float)(CAR_IMAGE_W-1));
-        o->left[y]=(uint8_t)l;o->right[y]=(uint8_t)r;
-        o->mid[y]=(uint8_t)clampi((int)(center+0.5f),0,CAR_IMAGE_W-1);
-        wt=CAR_LOOKAHEAD_HALF_WINDOW+1-abs(y-CAR_LOOKAHEAD_ROW);
-        if(wt<=0)continue;
-        sum+=center*wt;wsum+=wt;rows++;
-    }
-    if(wsum<CAR_RING_GUIDE_MIN_WEIGHT||rows<3)return 0;
-    *err=clampf(sum/(float)wsum-CAR_IMAGE_W*0.5f,-CAR_STEER_ERR_LIMIT_PX,CAR_STEER_ERR_LIMIT_PX);
-    return 1;
-}
-
 
 /* ---- 环岛特征（显示/记录用，不参与控制） ----
  * 实拍标定：环岛中心黑色岛 = 背景之外、尺寸有界、至少两侧被白路包围的黑色块。
@@ -322,19 +226,20 @@ static uint8_t ring_island_scan(const uint8_t *im)
     static int16_t stk[MAXP];
     static uint8_t hold=0;
     int x,y,found=0;
+    ring_isl_area=0;                                     /* P0-a：本帧未命中时面积记 0 */
     for(y=0;y<RH;y++)for(x=0;x<RW;x++){
         const uint8_t *row=im+((y*2)*CAR_IMAGE_W);
         mask[y*RW+x]=(row[x*2]<=128)?1:0;
     }
     for(y=0;y<RH;y++){
         for(x=0;x<RW;x++){
-            int a,x0,x1,y0,y1,top;
+            int a,x0,x1,y0,y1,top,sx=0,sy=0;
             if(mask[y*RW+x]!=1)continue;
             a=0;x0=x;x1=x;y0=y;y1=y;top=0;
             stk[top++]=(int16_t)(y*RW+x);mask[y*RW+x]=2;
             while(top>0){
                 int q=stk[--top];int qy=q/RW,qx=q-qy*RW;
-                a++;
+                a++;sx+=qx;sy+=qy;                       /* P0-a：质心累加 */
                 if(qx<x0)x0=qx;if(qx>x1)x1=qx;if(qy<y0)y0=qy;if(qy>y1)y1=qy;
                 if(qx>0   && mask[q-1]==1){mask[q-1]=2;stk[top++]=(int16_t)(q-1);}
                 if(qx<RW-1&& mask[q+1]==1){mask[q+1]=2;stk[top++]=(int16_t)(q+1);}
@@ -370,13 +275,233 @@ static uint8_t ring_island_scan(const uint8_t *im)
                     for(k=y1+1;k<=y1+2&&k<RH;k++){int c;for(c=x0;c<=x1;c++){cnt++;if(mask[k*RW+c]==0)white++;}}
                     if(cnt&&white*100/cnt>=50)good++;
                 }
-                if(good>=2)found=1;
+                if(good>=2){
+                    found=1;
+                    ring_isl_area=(uint16_t)a;
+                    ring_isl_cx=(uint8_t)(sx/a);
+                    ring_isl_cy=(uint8_t)(sy/a);
+                }
             }
         }
     }
     if(found){if(hold<3)hold++;}else if(hold>0)hold--;
+    /* P0-a：岛面积历史与增长标志（只记录） */
+    {
+        int k;
+        for(k=CAR_RING_ISLAND_HIST-1;k>0;k--)ring_isl_hist[k]=ring_isl_hist[k-1];
+        ring_isl_hist[0]=ring_isl_area;
+        if(ring_isl_hist[CAR_RING_ISLAND_GROW_FRAMES]>0 &&
+           (uint32_t)ring_isl_area*100u >= (uint32_t)ring_isl_hist[CAR_RING_ISLAND_GROW_FRAMES]*(100u+CAR_RING_ISLAND_GROW_PCT))
+            ring_isl_growing=1;
+        else ring_isl_growing=0;
+    }
     return (uint8_t)(hold>=2);
 }
+
+#if CAR_RING_MOUTH_LOG_ONLY
+/* P0-a：环岛口图像特征（定义与 work/ring_mouth/common.py 一致），只记录不控制。 */
+static void ring_mouth_scan(const uint8_t *im,uint8_t zebra)
+{
+    const int tops_n=12*148;                    /* 顶端白带：x20..167, y0..11 */
+    const int ctr_n=(147-40+1)*(104-25+1);
+    const int front_n=(117-70+1)*(69-25+1);
+    const int far_n=(167-20+1)*(51-15+1);
+    int x,y,white=0,ctr_black=0,front_black=0,far_black=0;
+    int tops_white=0,sep=0,near_sum=0,near_cnt=0,vhole=0;
+    for(y=0;y<CAR_IMAGE_H;y++){
+        int row_left=-1,row_right=-1,run_black=0;
+        for(x=0;x<CAR_IMAGE_W;x++){
+            int w=im[y*CAR_IMAGE_W+x]!=0;
+            if(w){
+                white++;if(row_left<0)row_left=x;row_right=x;run_black=0;
+                if(y<=11&&x>=20&&x<=167)tops_white++;
+            }else{
+                run_black++;
+                if(y>=8&&y<=22&&run_black>sep)sep=run_black;
+                if(y>=25&&y<=104&&x>=40&&x<=147)ctr_black++;
+                if(y>=25&&y<=69&&x>=70&&x<=117)front_black++;
+                if(y>=15&&y<=51&&x>=20&&x<=167)far_black++;
+            }
+        }
+        if(row_left>=0&&y>=90){near_sum+=row_right-row_left+1;near_cnt++;}
+    }
+    /* 逐列“白-黑-白”：最上白与最下白之间夹 ≥2 行黑 = 向前分叉 */
+    for(x=0;x<CAR_IMAGE_W;x++){
+        int top=-1,bot=-1,yy;
+        for(y=0;y<CAR_IMAGE_H;y++){if(im[y*CAR_IMAGE_W+x]){if(top<0)top=y;bot=y;}}
+        if(top<0||bot-top<6)continue;
+        yy=top+1;
+        while(yy<bot){
+            if(!im[yy*CAR_IMAGE_W+x]){
+                int s=yy;
+                while(yy<bot&&!im[yy*CAR_IMAGE_W+x])yy++;
+                if(yy-s>=2){vhole++;break;}
+            }else yy++;
+        }
+    }
+    {
+        int wf=white*100/(CAR_IMAGE_W*CAR_IMAGE_H);
+        int ctrp=ctr_black*100/ctr_n;
+        int frontp=front_black*100/front_n;
+        int farp=far_black*100/far_n;
+        int topsp=tops_white*100/tops_n;
+        int nearw=near_cnt?near_sum/near_cnt:0;
+        int A=(topsp>=CAR_RING_MOUTH_TOPS_MIN)&&(farp<=55)&&(ctrp<=15)&&(wf>=60)&&(nearw>=155)
+              &&(vhole>=CAR_RING_MOUTH_VHOLE_COLS);
+        int B=(frontp>=90)&&(ctrp>=80)&&(wf<=40)&&(topsp>=CAR_RING_MOUTH_TOPS_B_MIN);
+        ring_mouth_vhole=(uint8_t)(vhole>255?255:vhole);
+        ring_mouth_tops=(uint8_t)(topsp>100?100:(topsp<0?0:topsp));
+        ring_mouth_topsep=(uint8_t)(sep>255?255:sep);
+        ring_mouth_ok=(uint8_t)(A||B);
+        ring_mouth_flags=(uint8_t)((ring_isl_area?1u:0u)|(ring_mouth_ok?2u:0u)|
+                                   (ring_isl_growing?4u:0u)|(car_imu_ok?8u:0u)|(zebra?16u:0u)|
+                                   ((ring_isl_cx>=94)?32u:0u)|((ring_isl_cy<95)?64u:0u));
+    }
+}
+#endif
+
+#if CAR_RING_GEOM_LOG_ONLY
+/* ---- P0-b 入环几何：外边界 + 拐点 + 三角形/分叉 + 对侧直道（按材料）---- */
+static int16_t geo_l[CAR_IMAGE_H], geo_r[CAR_IMAGE_H];
+
+/* 边线窗口最小二乘拟合 x=a*y+b；use_left=1 左边界（x>1 有效），0 右边界（x<W-2 有效） */
+static int geo_fit_rows(const int16_t *edge,int y0,int y1,int use_left,float *pa,float *pb)
+{
+    int y,n=0; float sy=0,sx=0,syy=0,syx=0;
+    for(y=y0;y<=y1;y++){
+        int v=edge[y];
+        if(v<0)continue;
+        if(use_left){ if(v<=1)continue; } else { if(v>=CAR_IMAGE_W-2)continue; }
+        sy+=(float)y; sx+=(float)v; syy+=(float)y*(float)y; syx+=(float)y*(float)v; n++;
+    }
+    if(n<4)return 0;
+    {
+        float den=(float)n*syy-sy*sy;
+        if(fabsf(den)<1e-6f)return 0;
+        *pa=((float)n*syx-sy*sx)/den;
+        *pb=(sx-*pa*sy)/(float)n;
+    }
+    return n;
+}
+
+static void ring_geom_scan(const uint8_t *im,const track_result_t *o)
+{
+    int x,y,k,side,run,best_run,lo,hi,start,corner,last_row,py,px,ll,rr;
+    const int16_t *e,*opp;
+    float a1,b1,a2,b2;
+    /* 图像外边界（每行最左/最右白点） */
+    for(y=0;y<CAR_IMAGE_H;y++){
+        int l=-1,r=-1;
+        for(x=0;x<CAR_IMAGE_W;x++){
+            if(im[y*CAR_IMAGE_W+x]){ if(l<0)l=x; r=x; }
+        }
+        geo_l[y]=(int16_t)l; geo_r[y]=(int16_t)r;
+    }
+    /* 丢线行数（外边界） */
+    ll=0;rr=0;
+    for(y=CAR_RING_LOST_TOP;y<=CAR_RING_LOST_BOTTOM;y++){
+        if(geo_l[y]>=0&&geo_l[y]<=1)ll++;
+        if(geo_r[y]>=CAR_IMAGE_W-2)rr++;
+    }
+    geo_ll=(uint8_t)clampi(ll,0,255); geo_rr=(uint8_t)clampi(rr,0,255);
+    /* 侧向：环岛/角点所在几何侧优先（专利模板：环岛在哪侧，三角形/角点就在哪侧） */
+    if(ring_isl_area>0)side=(ring_isl_cx>=47)?1:-1;
+    else if(ll>rr+3)side=-1;
+    else if(rr>ll+3)side=1;
+    else side=0;
+    geo_side=(int8_t)side;
+    /* 开口带：开口侧连续丢线最长行段 */
+    run=0;best_run=0;lo=0;hi=0;start=0;
+    if(side!=0){
+        e=(side<0)?geo_l:geo_r;
+        for(y=CAR_RING_LOST_TOP;y<=CAR_RING_LOST_BOTTOM;y++){
+            int lost=(e[y]<0)||((side<0)?(e[y]<=1):(e[y]>=CAR_IMAGE_W-2));
+            if(lost){ if(run==0)start=y; run++; if(run>best_run){best_run=run;lo=start;hi=y;} }
+            else run=0;
+        }
+    }
+    geo_notch=(uint8_t)clampi(best_run,0,255);
+    /* 拐点（4.4.3 初始角点）：开口侧边线斜率突变 */
+    corner=0;last_row=0;py=-1;px=0;
+    if(side!=0){
+        for(y=CAR_RING_GEOM_CORNER_TOP;y<=CAR_RING_GEOM_CORNER_BOT;y++){
+            int v=e[y]; float sl;
+            if(v<0||((side<0)?(v<=1):(v>=CAR_IMAGE_W-2))){py=-1;continue;}
+            if(py>=0&&y-py<=2){
+                sl=(float)(v-px)/(float)(y-py);
+                if(fabsf(sl)>=CAR_RING_GEOM_CORNER_JUMP){corner++;last_row=y;}
+            }
+            py=y;px=v;
+        }
+    }
+    geo_corner=(uint8_t)(corner>7?7:corner);
+    geo_corner_row4=(uint8_t)clampi(last_row/4,0,31);
+    /* 三角形/分叉（专利）：开口带上下两段边线拟合，求夹角与顶点 */
+    geo_fork_angle=0.0f;geo_slope_up=0.0f;geo_slope_dn=0.0f;geo_apex=999;
+    if(side!=0&&best_run>=4){
+        int n1,n2,fy0,fy1,ny0,ny1;
+        fy0=lo-25;if(fy0<0)fy0=0; fy1=lo-2;
+        ny0=hi+2; ny1=hi+25;if(ny1>CAR_IMAGE_H-1)ny1=CAR_IMAGE_H-1;
+        n1=geo_fit_rows(e,fy0,fy1,(side<0)?1:0,&a2,&b2);
+        n2=geo_fit_rows(e,ny0,ny1,(side<0)?1:0,&a1,&b1);
+        if(n1>=4&&n2>=4&&fabsf(a1-a2)>1e-4f){
+            geo_slope_up=a2;geo_slope_dn=a1;
+            geo_fork_angle=fabsf(atanf(a1)-atanf(a2))*57.29578f;
+            geo_apex=(int)((b2-b1)/(a1-a2));
+        }
+    }
+    /* 对侧直道（专利：另一侧边界完整、近似直线） */
+    geo_opp_ok=0;geo_opp_rows=0;geo_opp_slope=0.0f;
+    if(side!=0){
+        int rows=0;
+        opp=(side<0)?geo_r:geo_l;
+        for(y=CAR_RING_LOST_TOP;y<=CAR_RING_LOST_BOTTOM;y++){
+            if(opp[y]>1&&opp[y]<CAR_IMAGE_W-2)rows++;
+        }
+        geo_opp_rows=(uint8_t)clampi(rows,0,255);
+        {
+            int n=geo_fit_rows(opp,55,85,(side>0)?1:0,&a1,&b1);
+            geo_opp_slope=a1;
+            if(rows>=CAR_RING_GEOM_OPP_MIN_ROWS&&n>=5&&fabsf(a1)<=CAR_RING_GEOM_OPP_SLOPE_MAX)geo_opp_ok=1;
+        }
+    }
+    /* 跨帧序列（材料：角点→黑环→三角形，不是同一帧） */
+    geo_side_hist[geo_side_i]=(int8_t)side;
+    geo_side_i=(uint8_t)((geo_side_i+1u)%CAR_RING_GEOM_SIDE_HIST);
+    {
+        int k2,l2=0,r2=0;
+        for(k2=0;k2<CAR_RING_GEOM_SIDE_HIST;k2++){
+            if(geo_side_hist[k2]<0)l2++;
+            else if(geo_side_hist[k2]>0)r2++;
+        }
+        geo_side_major=(l2>=2)?-1:((r2>=2)?1:0);
+    }
+    geo_corner_hist[geo_corner_i]=(uint8_t)((geo_corner>=1)?1u:0u);
+    geo_corner_i=(uint8_t)((geo_corner_i+1u)%CAR_RING_GEOM_CONFIRM_FRAMES);
+    geo_corner_recent=0;
+    for(k=0;k<CAR_RING_GEOM_CONFIRM_FRAMES;k++)if(geo_corner_hist[k])geo_corner_recent=1;
+    /* 4.4.3 角点序列：窗口内出现 >=2 次角点（初始角点 + 另一角点） */
+    {
+        int nc=0;
+        for(k=0;k<CAR_RING_GEOM_CONFIRM_FRAMES;k++)if(geo_corner_hist[k])nc++;
+        geo_corner2_recent=(uint8_t)(nc>=2);
+    }
+    geo_fork_hist[geo_fork_i]=(uint8_t)((geo_fork_angle>=CAR_RING_GEOM_FORK_ANGLE_DEG&&geo_apex<=CAR_RING_GEOM_APEX_TOP)?1u:0u);
+    geo_fork_i=(uint8_t)((geo_fork_i+1u)%CAR_RING_GEOM_FORK_WINDOW);
+    geo_fork_recent=0;
+    for(k=0;k<CAR_RING_GEOM_FORK_WINDOW;k++)if(geo_fork_hist[k])geo_fork_recent=1;
+    /* 标志位 */
+    geo_flags=0;
+    if(ring_isl_area>0)geo_flags|=1u;
+    if(side<0)geo_flags|=2u;
+    if(side>0)geo_flags|=4u;
+    if(geo_corner2_recent)geo_flags|=8u; /* 4.4.3 角点序列（>=2 次） */
+    if(geo_opp_ok)geo_flags|=16u;
+    if(geo_straight_recent)geo_flags|=32u;
+    if(ring_isl_growing)geo_flags|=64u;
+    if(o->zebra)geo_flags|=128u;
+}
+#endif
 
 void track_process(uint8_t *im,uint32_t now,track_result_t *o)
 {
@@ -480,9 +605,6 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
         }
         edge_avg_l=nl?sl/(float)nl:0.0f;edge_avg_r=nr?sr/(float)nr:0.0f;
         edge_rows_l=nl;edge_rows_r=nr;
-        ring_ev_open[0]=(uint8_t)clampi(nl,0,255);ring_ev_open[1]=(uint8_t)clampi(nr,0,255);
-        ring_ev_notch[0]=(uint8_t)clampi(nr,0,255);ring_ev_notch[1]=(uint8_t)clampi(nl,0,255);
-        ring_ev_opp[0]=ring_ev_opp[1]=(uint8_t)clampi((int)fabsf(edge_avg_r-edge_avg_l),0,255);
     }
     /* ---- 环岛/十字几何特征（用户实车经验）----
      * 单侧丢线 + 正前方直行 → 环岛口；单侧丢线 + 前方是弯的 → 普通弯道；两侧都丢 + 直行 → 十字。 */
@@ -512,6 +634,28 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
     /* 黑岛特征：环岛中心“被白路包围的黑色岛”。现在它是环岛触发的主证据
      * （原来只在 CAR_RING_ENABLE=0 时用来显示/记录；现在常开，和控制共用）。 */
     o->ring_cand=ring_island_scan(im);
+#if CAR_RING_GEOM_LOG_ONLY
+    /* 直道记忆：每帧便宜更新 */
+    geo_straight_hist[geo_straight_i]=ring_straight_ahead;
+    geo_straight_i=(uint8_t)((geo_straight_i+1u)%CAR_RING_GEOM_STRAIGHT_HIST);
+    geo_straight_recent=0;
+    {int kg;for(kg=0;kg<CAR_RING_GEOM_STRAIGHT_HIST;kg++)if(geo_straight_hist[kg])geo_straight_recent=1;}
+    /* 重几何（全图外边界+拟合）只在环岛候选/丢线时算，避免拖慢 50Hz 图像处理 */
+    if(o->ring_cand||ring.side||ring_left_lost>=CAR_RING_LOST_MIN_ROWS||ring_right_lost>=CAR_RING_LOST_MIN_ROWS)
+        ring_geom_scan(im,o);
+    else{
+        geo_side=0;geo_side_major=0;geo_flags=0;
+        geo_ll=(uint8_t)clampi(ring_left_lost,0,255);geo_rr=(uint8_t)clampi(ring_right_lost,0,255);
+        geo_notch=0;geo_corner=0;geo_corner_row4=0;geo_corner_recent=0;geo_corner2_recent=0;
+        geo_fork_angle=0.0f;geo_apex=999;geo_fork_recent=0;geo_opp_ok=0;geo_opp_rows=0;geo_opp_slope=0.0f;
+        geo_corner_hist[geo_corner_i]=0;geo_corner_i=(uint8_t)((geo_corner_i+1u)%CAR_RING_GEOM_CONFIRM_FRAMES);
+        geo_fork_hist[geo_fork_i]=0;geo_fork_i=(uint8_t)((geo_fork_i+1u)%CAR_RING_GEOM_FORK_WINDOW);
+        geo_side_hist[geo_side_i]=0;geo_side_i=(uint8_t)((geo_side_i+1u)%CAR_RING_GEOM_SIDE_HIST);
+    }
+#endif
+#if CAR_RING_MOUTH_LOG_ONLY
+    ring_mouth_scan(im,o->zebra);   /* P0-a：只计算口特征/岛面积并写日志，不参与控制 */
+#endif
     /* ---- 元素识别 ---- */
     ring_split_rows=split_rows;
     /* 环岛口仲裁：黑岛 + 单侧丢线 = 环岛口候选。此时禁止十字判据计数，
@@ -523,7 +667,7 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
     }
     cross_count=(CAR_CROSS_ENABLE && !ring_hint && wide_both>=CAR_CROSS_WIDE_ROWS && split_rows<6)?cross_count+1:0; /* 十字：白路横贯整幅的行数（环岛口候选时不判十字） */
     hole_count=(CAR_OBSTACLE_ENABLE && split_rows>=5 && wide_both<10 && open_l<14 && open_r<14)?hole_count+1:0;
-    if(!ring.side)ring_save_ref(o,now);
+    if(!ring.side)ring_repair_save_ref(o,row_seen,road_width,now);
     if(CAR_RING_ENABLE){ring_update(o,now);ring_edge_push();}   /* 环岛状态机 + 边线历史（用于“另一侧是否稳定”判断） */
     if(ring.side<0)active=TRACK_RING_LEFT;    else if(ring.side>0)active=TRACK_RING_RIGHT;
     else{
@@ -544,17 +688,39 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
         }
     }
 #if CAR_RUN_LOG_ENABLE
-    /* 环岛诊断包：每 200ms 交替上报左右两侧的开口/缺口计数，recorder 写 ring_diag.csv。
-     * 调试门槛时可以直接看正常路段和环岛口的计数差多少。 */
-    if((uint32_t)(now-ring_diag_at)>=200u){
-        int idx;
-        ring_diag_at=now;
-        idx=ring.side<0?0:(ring.side>0?1:(ring_diag_flip=!ring_diag_flip));
-        /* stage：9=只看到黑岛（未进环控制）、1=ENTER、2=INSIDE、0=无；
-         * votes=触发确认帧数（votes_med），调触发门槛就看这一列。 */
-        run_log_ring(now,ring.side?(uint8_t)ring.stage:(o->ring_cand?9u:0u),
-                     ring.side?ring.votes_med:(o->ring_cand?1u:0u),
-                     ring_ev_open[idx],ring_ev_notch[idx],ring_ev_opp[idx],ring_ev_match[idx],(uint8_t)idx,ring_ev_far[idx],(uint8_t)clampi(ring_split_rows,0,255));
+    /* P0-b 环岛几何诊断包：环岛候选/状态期间 40ms 一包，其余 200ms。
+     * 映射：misses=side(1左/2右), both=flags, gap=左丢线, turn=右丢线, needed=开口带行数,
+     *       relatched=角点<<5|行/4, p2_reason=岛面积/8, entry_elapsed_ms=geom1, entry_counts=geom2 */
+    {
+        uint32_t ring_diag_period=(ring.side||o->ring_cand)?40u:200u;
+        if((uint32_t)(now-ring_diag_at)>=ring_diag_period){
+            uint32_t elapsed=ring.side?(uint32_t)(now-ring.stage_ms):0u;
+            uint32_t counts=ring.side?(uint32_t)(car_distance-ring.dist0):0u;
+            uint32_t g1,g2;
+            int ang=(int)(geo_fork_angle+0.5f),apex=geo_apex,opp=geo_opp_rows,su,du;
+            ring_diag_at=now;
+            if(elapsed>4095u)elapsed=4095u;
+            if(counts>0xFFFFFu)counts=0xFFFFFu;
+            if(ang<0)ang=0;if(ang>90)ang=90;
+            if(apex<0)apex=0;if(apex>127)apex=127;
+            if(opp>63)opp=63;
+            su=clampi((int)(geo_slope_up*2.0f+4.5f),0,7);
+            du=clampi((int)(geo_slope_dn*2.0f+8.5f),0,15);
+            g1=(elapsed&0xFFFu)|((uint32_t)ang<<12)|((uint32_t)apex<<19)|((uint32_t)opp<<26);
+            g2=(counts&0xFFFFFu)|((uint32_t)clampi((int)(geo_opp_slope*16.0f+16.5f),0,31)<<20)|
+               ((uint32_t)su<<25)|((uint32_t)du<<28);
+            run_log_ring(now,
+                         ring.side?(uint8_t)ring.stage:(o->ring_cand?9u:0u),
+                         ring.side?ring.votes_med:(o->ring_cand?1u:0u),
+                         (uint8_t)geo_flags,
+                         geo_ll,
+                         geo_rr,
+                         geo_notch,
+                         (uint8_t)((geo_side<0)?1u:((geo_side>0)?2u:0u)),
+                         (uint8_t)((geo_corner<<5)|geo_corner_row4),
+                         (uint8_t)clampi((int)(ring_isl_area/8),0,255));
+            run_log_ring_ext(g1,g2,geo_flags);
+        }
     }
 #endif
     o->valid=(uint8_t)(contrast>=CAR_MIN_CONTRAST && valid>=CAR_MIN_VALID_ROWS && weight_sum>0);
@@ -594,34 +760,60 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
      * INSIDE：以岛边缘为可信边补出另一侧线取中线，沿岛边缘拐进环内；
      * 补线失败时用保守打角兜底。 */
     if(ring.side){
-        ring_pick_trust(o);
+        ring_repair_in_t rin;
+        rin.im=im;
+        rin.o=o;
+        rin.row_seen=row_seen;
+        rin.road_width=road_width;
+        rin.stage=ring.stage;
+        rin.ring_side=ring.side;
+        rin.car_distance=car_distance;
+        rin.now_ms=now;
         if(ring.stage==RING_STAGE_ENTER){
-            int island_rows=(ring.side<0)?edge_rows_l:edge_rows_r;
-            uint32_t el=(uint32_t)(now-ring.stage_ms);
-            /* 不再用“对侧边线 - 路宽模型”硬算中线：环岛口附近没丢的那条边线本身在快速变化，
-             * 这样算出的中心会短暂指向前进方向的反面，表现为“先往反方向打一下再拐正”。
-             * 现在 ENTER 只做两件事：
-             *   1) 岛边线还没出现 → 保持当前打角并缓慢回正，走直线（不产生反向假动作）；
-             *   2) 连续 CAR_RING_ENTER_READY_FRAMES 帧看到岛边线 → 进 INSIDE，用岛边线补线拐进环。 */
-            /* 朝环岛侧主动打角：环岛口处“中线”本身不可靠（岛边线与外侧边线的宽度差很多），
-             * 只靠补线会算成直行甚至反打（实测 run001 环岛口 error=+16，方向朝直道）。
-             * 这里直接用固定偏置把车头带进环口，方向 = ring.side。 */
-            previous_error=clampf((float)ring.side*CAR_RING_ENTER_BIAS_PX,
-                                  -CAR_STEER_ERR_LIMIT_PX,CAR_STEER_ERR_LIMIT_PX);
-            lost_frames=0;o->valid=1;
-            if(island_rows>=CAR_RING_EDGE_MIN_ROWS){
-                if(ring.enter_ready<CAR_RING_ENTER_READY_FRAMES)ring.enter_ready++;
-                else{ring.stage=RING_STAGE_INSIDE;ring.stage_ms=now;ring.peak_valid=0;ring.enter_ready=0;ring.inside_lost=0;}
-            }else ring.enter_ready=0;
-            if(ring.stage==RING_STAGE_ENTER&&el>=CAR_RING_ENTER_MAX_MS){
-                ring.stage=RING_STAGE_INSIDE;ring.stage_ms=now;ring.peak_valid=0;ring.enter_ready=0;
+            uint32_t counts=(uint32_t)(car_distance-ring.dist0);
+            float esc=1.0f+(float)counts/1500.0f*CAR_RING_ENTER_ESC_STEP;
+            if(esc>CAR_RING_ENTER_ESC_MAX)esc=CAR_RING_ENTER_ESC_MAX;
+            {
+                int opening_open;
+                if(ring.side<0) opening_open=(ring_left_lost>=CAR_RING_LOST_MIN_ROWS)||(geo_notch>=CAR_RING_LOST_MIN_ROWS);
+                else            opening_open=(ring_right_lost>=CAR_RING_LOST_MIN_ROWS)||(geo_notch>=CAR_RING_LOST_MIN_ROWS);
+                if(opening_open){
+                    ring.enter_free=0;ring.entered=0;
+                    previous_error*=0.85f;
+                    lost_frames=0;o->valid=1;
+                }else{
+                    if(!ring.enter_free){ring.enter_free=1;ring.enter_free_dist=car_distance;}
+                    if((uint32_t)(car_distance-ring.enter_free_dist)<CAR_RING_ENTER_DELAY_COUNTS){
+                        previous_error*=0.85f;
+                        lost_frames=0;o->valid=1;
+                    }else{
+                        float gerr=0.0f;
+                        ring_repair_out_t rout;
+                        rin.trust_side=ring_repair_pick_trust(&rin);
+                        ring_repair_run(&rin,&rout);
+                        if(rout.ok)gerr=rout.error;
+                        previous_error=clampf(gerr+(float)ring.side*CAR_RING_ENTER_BIAS_PX*esc,
+                                              -CAR_STEER_ERR_LIMIT_PX,CAR_STEER_ERR_LIMIT_PX);
+                        ring.entered=1;
+                        lost_frames=0;o->valid=1;
+                    }
+                }
+            }
+            if(counts>=(uint32_t)((uint32_t)CAR_RING_ENTER_ANGLE_DEG*CAR_RING_COUNTS_360/360u)){
+                if(!ring.entered){
+                    ring.side=0;ring.stage=RING_STAGE_IDLE;
+                    ring.cooldown_until=now+CAR_RING_COOLDOWN_MS;
+                }else{
+                    ring.stage=RING_STAGE_INSIDE;ring.stage_ms=now;
+                }
             }
         }
         if(ring.stage==RING_STAGE_INSIDE){
-            float gerr;
-            ring.trust_side=ring.side;   /* 以岛边缘为可信边：左环信左线补右线，右环反之 */
-            if(ring_guide(o,&gerr)){
-                /* 补线只提供基准，再叠加朝环侧的偏置，保证沿环内侧持续转 */
+            ring_repair_out_t rout;
+            rin.trust_side=ring.side;
+            if(ring_repair_run(&rin,&rout)&&rout.ok){
+                float gerr=rout.error;
+                if((ring.side<0&&gerr>0.0f)||(ring.side>0&&gerr<0.0f))gerr=0.0f;
                 previous_error=clampf(gerr+(float)ring.side*CAR_RING_INSIDE_BIAS_PX,
                                       -CAR_STEER_ERR_LIMIT_PX,CAR_STEER_ERR_LIMIT_PX);
                 lost_frames=0;o->valid=1;
@@ -634,17 +826,17 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
                     lost_frames=0;o->valid=1;
                 }
             }
-            /* 每帧锁存环内打角（出环补线失败时用它继续按环曲率带出） */
             ring.carry=previous_error;
         }
         if(ring.stage==RING_STAGE_EXIT){
             float gerr=0.0f;
             uint32_t el;
-            /* 出环补线：岛边线没了，只剩外侧边线 → 用外侧边线补出内侧（trust 取反），
-             * 再叠加朝环侧的小偏置把出环弧线走完；补线失败时用环内锁存的打角。 */
-            ring.trust_side=(int8_t)(-ring.side);
+            ring_repair_out_t rout;
+            rin.trust_side=(int8_t)(-ring.side);
             el=(uint32_t)(now-ring.stage_ms);
-            if(ring_guide(o,&gerr))
+            ring_repair_run(&rin,&rout);
+            if(rout.ok)gerr=rout.error;
+            if(rout.ok)
                 previous_error=clampf(gerr+(float)ring.side*CAR_RING_EXIT_BIAS_PX,
                                       -CAR_STEER_ERR_LIMIT_PX,CAR_STEER_ERR_LIMIT_PX);
             else
@@ -653,7 +845,6 @@ void track_process(uint8_t *im,uint32_t now,track_result_t *o)
             lost_frames=0;o->valid=1;
             if((uint32_t)(car_distance-ring.exit_dist0)>=CAR_RING_EXIT_COUNTS||el>=CAR_RING_EXIT_MS){
                 ring.side=0;ring.stage=RING_STAGE_IDLE;
-                ring.inside_lost=ring.exit_ready=0;
                 ring.cooldown_until=now+CAR_RING_COOLDOWN_MS;
             }
         }

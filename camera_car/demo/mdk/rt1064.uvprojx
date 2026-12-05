@@ -415,6 +415,11 @@
               <FilePath>..\user\src\track.c</FilePath>
             </File>
             <File>
+              <FileName>ring_repair.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\user\src\ring_repair.c</FilePath>
+            </File>
+            <File>
               <FileName>car_control.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\user\src\car_control.c</FilePath>
